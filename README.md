@@ -1,0 +1,113 @@
+# rustc_codegen_qbe_mbt
+
+A rustc codegen backend that lowers MIR to QBE IL text and compiles the IL with
+[qbe.mbt](https://github.com/azhzx/qbe.mbt) through its C ABI, producing Mach-O
+arm64 objects that rustc links with the system C compiler.
+
+The architecture follows
+[rustc_codegen_cranelift](https://github.com/rust-lang/rustc_codegen_cranelift):
+a dylib implementing rustc_codegen_ssa::CodegenBackend, an AOT driver that
+codes one codegen unit at a time, and a MIR traversal that builds the IR. The
+IR layer is QBE IL text instead of Cranelift IR.
+
+## Status
+
+Only aarch64-apple-darwin is supported today.
+
+| Milestone | Scope | Status |
+| --- | --- | --- |
+| M0 | Backend loads, produces a valid object for an empty crate | done |
+| M1 | Scalar Rust: ints/floats, arithmetic, casts, comparisons, branches, switch, calls, recursion, no_std staticlibs | done |
+| M2 | Aggregates by value, arrays, blits, indirect arguments, sret convention | partial |
+| M2 | Drops, panic machinery, statics/data, enums, ScalarPair returns | todo |
+| M3 | Self-hosted sysroot (build-std), core/alloc/std, slices/str/Vec | todo |
+| M4 | Weak/linkonce linkage, TLS, atomics, global_allocator, extern C aggregates (QBE :type), inline asm | todo |
+| M5 | Full build_system, CI matrix, docs, optional JIT | todo |
+
+What works end to end today: no_std staticlibs compiled by this backend and
+linked from C, covering integer/float arithmetic, casts, comparisons, loops,
+switch, recursion, direct and indirect calls, structs passed by value and
+returned by value (Rust ABI), arrays, and aggregate copies. See
+tests/run-pass.
+
+What does not work yet: standard library programs (there is no self-hosted
+sysroot), destructors, panic messages (assert failures trap), statics and
+constant aggregates, enums/discriminants, i128/f16/f128, unwinding, atomics,
+TLS, SIMD, inline assembly, debug info, LTO and weak linkage. Every unsupported
+path either reports a fatal diagnostic or carries a FIXME comment; see
+docs/limitations.md.
+
+## Requirements
+
+- macOS on arm64 (the qbe.mbt C ABI currently emits arm64 Mach-O only)
+- rustup toolchain nightly-2026-11-20 with rust-src, rustc-dev, llvm-tools and
+  rustfmt (pinned by rust-toolchain.toml)
+- MoonBit toolchain with moonc 0.10.21 or newer, on PATH
+- git submodules (vendor/qbe.mbt is pinned to a qbe.mbt commit that exports the
+  IL-text compile entry points)
+
+    git submodule update --init --recursive
+
+## Build
+
+    ./y.sh build
+
+produces target/debug/librustc_codegen_qbe_mbt.dylib. Release:
+
+    ./y.sh release
+
+## Usage
+
+Point rustc at the dylib:
+
+    rustc --crate-type=staticlib \
+        -Zcodegen-backend=$PWD/target/debug/librustc_codegen_qbe_mbt.dylib \
+        -Cpanic=abort -Cdebug-assertions=off -Coverflow-checks=off \
+        -Ccodegen-units=1 \
+        -o libfoo.a foo.rs
+
+Overflow checks must be disabled until checked arithmetic is implemented, and
+panic=abort is required because unwinding is not supported.
+
+Wrapper drivers:
+
+    ./y.sh dist
+    QBE_REAL_RUSTC=$(rustup which rustc) dist/rustc-qbe --crate-type=staticlib ...
+    dist/cargo-qbe build
+
+The wrappers only work for no_std crates for now; cargo/std builds need M3.
+
+## Tests
+
+    ./y.sh test
+
+This runs the qbe-mbt-ffi unit tests (including a concurrency test of the
+serialized MoonBit pipeline) and tests/run.sh, which compiles every file in
+tests/run-pass as a staticlib, links it with tests/harness.c, and runs it. A
+test returns 0 on success or a bitmask of failed checks.
+
+## Architecture
+
+- src/lib.rs: CodegenBackend, target config, codegen_crate and join_codegen.
+- src/driver/aot.rs: codegen unit driver, object emission through qbe-mbt-ffi.
+- src/module.rs: QBE module/function builders. Functions accumulate IL lines,
+  SSA temporaries are named as they are created, and locals live in one stack
+  frame that QBE's promote/loadopt passes turn back into SSA.
+- src/base.rs: MIR traversal (statements, terminators, values, places) and the
+  aggregate construction / copy lowering.
+- src/common.rs, src/abi.rs, src/cast.rs: layout/FnAbi helpers, PassMode to QBE
+  signature mapping, and scalar casts.
+- qbe-mbt-ffi: safe Rust wrapper around qbe.mbt's C ABI. The MoonBit pipeline
+  has process-global state, so calls are serialized by a mutex; the runtime is
+  initialized once. Objects are produced by qbe.mbt's own Mach-O writer.
+
+Rust ABI convention: aggregate returns use a hidden leading pointer parameter
+(sret) and aggregate arguments passed Indirect become pointer parameters.
+This is self-consistent for Rust ABI functions compiled by this backend. The
+platform C ABI passes aggregates differently (sret in x8, by-value
+aggregates through memory), so extern "C" functions with aggregate arguments
+or returns are rejected until QBE's native :type aggregate support is wired up.
+
+## License
+
+Apache-2.0 OR MIT. See LICENSE-APACHE, LICENSE-MIT and THIRD_PARTY_NOTICES.md.

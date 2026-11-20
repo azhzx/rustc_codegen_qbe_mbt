@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install rustc nightly
+        run: |
+          rustup toolchain install nightly-2026-11-20 --profile minimal \
+            --component rust-src,rustc-dev,llvm-tools,rustfmt
+          rustup default nightly-2026-11-20
+
+      - name: Install MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Build backend
+        run: ./y.sh build
+
+      - name: Test
+        run: ./y.sh test

@@ -1,0 +1,261 @@
+//! AOT driver: codegen each codegen unit to a QBE module, ask qbe.mbt to
+//! compile it to a Mach-O arm64 object, and hand the object path to rustc's
+//! default linker driver.
+//!
+//! Ported from cg_clif src/driver/aot.rs. The cranelift_object module is
+//! replaced by qbe-mbt-ffi; module construction and function codegen are the
+//! same rustc_codegen_ssa callbacks.
+
+use std::convert::Infallible;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use rustc_ast::expand::allocator::AllocatorMethod;
+use rustc_codegen_ssa::back::lto::ThinModule;
+use rustc_codegen_ssa::back::write::{
+    CodegenContext, FatLtoInput, ModuleConfig, SharedEmitter, TargetMachineFactoryFn, ThinLtoInput,
+};
+use rustc_codegen_ssa::traits::{ExtraBackendMethods, WriteBackendMethods};
+use rustc_codegen_ssa::{CompiledModule, ModuleCodegen, ModuleKind};
+use rustc_data_structures::profiling::SelfProfilerRef;
+use rustc_errors::{DiagCtxt, DiagCtxtHandle};
+use rustc_middle::dep_graph::WorkProduct;
+use rustc_middle::mono::MonoItem;
+use rustc_session::config::{OutputFilenames, OutputType};
+use rustc_session::{BorrowedIncrCompSession, Session};
+use rustc_span::Symbol;
+
+use crate::prelude::*;
+
+pub(crate) struct AotModule {
+    producer: String,
+    module: crate::module::QbeModule,
+}
+
+fn make_module(tcx: TyCtxt<'_>, cgu_name: &str) -> AotModule {
+    // FIXME(qbe-mbt): reject non-aarch64-apple-darwin targets here (the qbe.mbt
+    // C ABI only emits arm64 Mach-O objects today). Kept permissive until the
+    // target check lands with the sysroot milestone.
+    let _ = tcx;
+    AotModule {
+        producer: format!("rustc_codegen_qbe_mbt {}", env!("CARGO_PKG_VERSION")),
+        module: crate::module::QbeModule::new(cgu_name),
+    }
+}
+
+fn emit_module(
+    output_filenames: &OutputFilenames,
+    module: crate::module::QbeModule,
+    kind: ModuleKind,
+    name: String,
+) -> Result<CompiledModule, String> {
+    let mut il = module.emit_il();
+    if il.trim().is_empty() {
+        // A codegen unit can legitimately contain no functions (empty crate,
+        // metadata-only build). QBE needs a data item to produce a valid object.
+        il.push_str("data $__qbe_mbt_empty_cgu = { b 0 }\n");
+    }
+    if std::env::var_os("QBE_MBT_DUMP_IL").is_some() {
+        eprintln!("===== QBE IL for {name} =====\n{il}");
+    }
+    if let Some(path) = std::env::var_os("QBE_MBT_SAVE_IL") {
+        let _ = std::fs::write(&path, &il);
+    }
+    let object_bytes = qbe_mbt_ffi::compile_object(&il)
+        .map_err(|e| format!("qbe.mbt object emission failed:\n{e}\n--- IL ---\n{il}"))?;
+
+    let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
+    if let Some(parent) = tmp_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = File::create(&tmp_file)
+        .map_err(|err| format!("error creating object file {}: {err}", tmp_file.display()))?;
+    let mut file = BufWriter::new(file);
+    use std::io::Write;
+    file.write_all(&object_bytes)
+        .map_err(|err| format!("error writing object file: {err}"))?;
+    file.flush()
+        .map_err(|err| format!("error writing object file: {err}"))?;
+
+    Ok(CompiledModule {
+        name,
+        kind,
+        object: Some(tmp_file),
+        global_asm_object: None,
+        dwarf_object: None,
+        bytecode: None,
+        assembly: None,
+        llvm_ir: None,
+    })
+}
+
+fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
+    let _timer = tcx
+        .prof
+        .generic_activity_with_arg("codegen cgu", cgu_name.as_str());
+
+    let cgu = tcx.codegen_unit(cgu_name);
+    let mono_items = cgu.items_in_deterministic_order(tcx);
+
+    let mut module = make_module(tcx, cgu_name.as_str());
+    super::predefine_mono_items(tcx, &mut module.module, &mono_items);
+    for (mono_item, _item_data) in mono_items {
+        match mono_item {
+            MonoItem::Fn(instance) => {
+                crate::base::codegen_fn(tcx, &mut module.module, instance);
+            }
+            MonoItem::Static(def_id) => {
+                crate::constant::codegen_static(
+                    &mut crate::base::CodegenCx::new(tcx, crate::module::QbeModule::new("dummy")),
+                    def_id,
+                );
+            }
+            MonoItem::GlobalAsm(_item_id) => {
+                // FIXME(qbe-mbt): global_asm! support (assemble with the system
+                // clang and feed the extra object to the linker), M4.
+                unimplemented!("qbe-mbt: global_asm! is not supported yet");
+            }
+        }
+    }
+
+    module
+}
+
+fn compile_cgu(
+    _prof: &SelfProfilerRef,
+    dcx: DiagCtxtHandle<'_>,
+    output_filenames: &OutputFilenames,
+    _should_write_ir: bool,
+    aot_module: AotModule,
+    cgu_name: String,
+    kind: ModuleKind,
+) -> Result<CompiledModule, String> {
+    let _ = dcx;
+    emit_module(output_filenames, aot_module.module, kind, cgu_name)
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct AotDriver;
+
+impl ExtraBackendMethods for AotDriver {
+    type Module = AotModule;
+
+    fn codegen_allocator<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        module_name: &str,
+        methods: &[AllocatorMethod],
+    ) -> Self::Module {
+        // FIXME(qbe-mbt): rustc calls this when a crate defines/uses the global
+        // allocator; it must emit the __rust_alloc* shim. Port cg_clif
+        // src/allocator.rs (M3, needs the custom sysroot).
+        let _ = (tcx, module_name, methods);
+        unimplemented!("qbe-mbt: codegen_allocator is not implemented yet (M3)")
+    }
+
+    fn compile_codegen_unit(
+        &self,
+        tcx: TyCtxt<'_>,
+        cgu_name: Symbol,
+        _bitcode_needed: bool,
+    ) -> (ModuleCodegen<Self::Module>, u64) {
+        let start_time = Instant::now();
+
+        let dep_node = tcx.codegen_unit(cgu_name).codegen_dep_node(tcx);
+        let (module, _) = tcx.dep_graph.with_task(
+            dep_node,
+            tcx,
+            || {
+                let aot_module = codegen_cgu(tcx, cgu_name);
+                ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), aot_module)
+            },
+            Some(rustc_middle::dep_graph::hash_result),
+        );
+
+        let time_to_codegen = start_time.elapsed();
+        let cost = time_to_codegen.as_nanos() as u64;
+        (module, cost)
+    }
+}
+
+impl WriteBackendMethods for AotDriver {
+    type Module = AotModule;
+    type ModuleBuffer = Infallible;
+    type TargetMachine = ();
+    type ThinData = Infallible;
+
+    fn target_machine_factory(&self, _sess: &Session) -> TargetMachineFactoryFn<Self> {
+        Arc::new(|_, _| ())
+    }
+
+    fn optimize_and_codegen_fat_lto(
+        _sess: &Session,
+        _cgcx: &CodegenContext,
+        _shared_emitter: &SharedEmitter,
+        _tm_factory: TargetMachineFactoryFn<Self>,
+        _exported_symbols_for_lto: &[String],
+        _each_linked_rlib_for_lto: &[PathBuf],
+        _modules: Vec<FatLtoInput<Self>>,
+    ) -> CompiledModule {
+        unreachable!("LTO is rejected in CodegenBackend::init")
+    }
+
+    fn run_thin_lto(
+        _cgcx: &CodegenContext,
+        _prof: &SelfProfilerRef,
+        _incr_comp_session: Option<&BorrowedIncrCompSession>,
+        _dcx: rustc_errors::DiagCtxtHandle<'_>,
+        _exported_symbols_for_lto: &[String],
+        _each_linked_rlib_for_lto: &[PathBuf],
+        _modules: Vec<ThinLtoInput<Self>>,
+    ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
+        unreachable!("LTO is rejected in CodegenBackend::init")
+    }
+
+    fn optimize(
+        _cgcx: &CodegenContext,
+        _prof: &SelfProfilerRef,
+        _shared_emitter: &SharedEmitter,
+        _module: &mut ModuleCodegen<Self::Module>,
+        _config: &ModuleConfig,
+    ) {
+        // QBE runs its own optimization pipeline; nothing to do here.
+    }
+
+    fn optimize_and_codegen_thin(
+        _cgcx: &CodegenContext,
+        _prof: &SelfProfilerRef,
+        _shared_emitter: &SharedEmitter,
+        _tm_factory: TargetMachineFactoryFn<Self>,
+        _thin: ThinModule<Self>,
+    ) -> CompiledModule {
+        unreachable!("LTO is rejected in CodegenBackend::init")
+    }
+
+    fn codegen(
+        cgcx: &CodegenContext,
+        prof: &SelfProfilerRef,
+        shared_emitter: &SharedEmitter,
+        module: ModuleCodegen<Self::Module>,
+        config: &ModuleConfig,
+    ) -> CompiledModule {
+        let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
+        compile_cgu(
+            prof,
+            dcx.handle(),
+            &cgcx.output_filenames,
+            config.emit_ir,
+            module.module_llvm,
+            module.name,
+            module.kind,
+        )
+        .unwrap_or_else(|err| dcx.handle().fatal(err))
+    }
+
+    fn serialize_module(_module: Self::Module, _is_thin: bool) -> Self::ModuleBuffer {
+        unreachable!("LTO is rejected in CodegenBackend::init")
+    }
+}

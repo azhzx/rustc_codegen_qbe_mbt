@@ -1,0 +1,43 @@
+//! cargo driver that makes every rustc invocation use the QBE backend.
+//!
+//! Mirrors cg_clif's scripts/cargo-clif.rs: it points RUSTC at the rustc-qbe
+//! wrapper and records the real rustc in QBE_REAL_RUSTC.
+//!
+//! FIXME(qbe-mbt): cg_clif additionally sets RUSTFLAGS for its custom sysroot.
+//! That needs M3; without it this wrapper only builds no_std crates.
+
+use std::env;
+use std::ffi::OsString;
+use std::process::{Command, ExitCode};
+
+fn main() -> ExitCode {
+    let exe = env::current_exe().unwrap_or_default();
+    let wrapper = exe
+        .parent()
+        .map(|dir| dir.join("rustc-qbe"))
+        .unwrap_or_else(|| OsString::from("rustc-qbe").into());
+
+    if !wrapper.exists() {
+        eprintln!(
+            "cargo-qbe: missing rustc-qbe next to this executable ({}); run ./y.sh dist",
+            wrapper.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let real = env::var_os("QBE_REAL_RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+    let mut cmd = Command::new(env::var_os("CARGO_REAL").unwrap_or_else(|| OsString::from("cargo")));
+    cmd.env("RUSTC", &wrapper);
+    cmd.env("QBE_REAL_RUSTC", real);
+    if let Some(backend) = env::var_os("QBE_MBT_BACKEND") {
+        cmd.env("QBE_MBT_BACKEND", backend);
+    }
+    cmd.args(env::args_os().skip(1));
+    match cmd.status() {
+        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+        Err(err) => {
+            eprintln!("cargo-qbe: failed to spawn cargo: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

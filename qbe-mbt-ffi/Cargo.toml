@@ -1,0 +1,12 @@
+[package]
+name = "qbe-mbt-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "Thin Rust FFI over the qbe.mbt C ABI: compile QBE IL text to aarch64 assembly or a Mach-O object"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/azhzx/rustc_codegen_qbe_mbt"
+publish = false
+
+[lib]
+name = "qbe_mbt_ffi"
+path = "src/lib.rs"

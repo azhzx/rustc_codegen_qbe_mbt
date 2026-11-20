@@ -1,0 +1,7 @@
+target/
+/dist
+/build
+*.o
+*.dylib
+.DS_Store
+__pycache__/

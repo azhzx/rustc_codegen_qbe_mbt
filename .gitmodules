@@ -1,0 +1,3 @@
+[submodule "vendor/qbe.mbt"]
+	path = vendor/qbe.mbt
+	url = https://github.com/azhzx/qbe.mbt.git

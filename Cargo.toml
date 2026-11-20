@@ -1,0 +1,24 @@
+[workspace]
+members = ["qbe-mbt-ffi"]
+resolver = "2"
+
+[package]
+name = "rustc_codegen_qbe_mbt"
+version = "0.1.0"
+edition = "2024"
+description = "QBE codegen backend for rustc (via the qbe.mbt C ABI)"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/azhzx/rustc_codegen_qbe_mbt"
+publish = false
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+qbe-mbt-ffi = { path = "qbe-mbt-ffi" }
+
+[profile.dev]
+debug = true
+
+[package.metadata.rust-analyzer]
+rustc_private = true
