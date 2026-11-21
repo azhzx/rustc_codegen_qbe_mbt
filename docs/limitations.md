@@ -5,106 +5,127 @@ for this project is: no silent simplification. Unsupported paths must either
 produce a fatal diagnostic or be marked with a FIXME comment at the point of
 use.
 
+## Status summary
+
+- M0: done.
+- M1: done (scalar Rust, control flow, calls).
+- M2: substantially done. Statics/data/relocations, vtables, drops, checked
+  arithmetic, enums (direct tags and niches), pair values (&str/slices/tuples),
+  aggregate construction/copies/repeats, function pointer constants, unsizing
+  to slices and trait objects, single-register C ABI casts, track_caller.
+- M3: in progress and blocked. A core build reaches the i128 lowering and stops
+  there; see docs/m3-progress.md.
+- M4/M5: linkonce/weak linkage, TLS, atomics, SIMD, full C aggregate ABI
+  (:type), inline asm, debug info, sysroot tooling and the cg_clif-style
+  build_system are not done.
+
 ## Calling convention / ABI
 
-- Aggregate returns use a hidden leading pointer parameter, and Indirect
-  arguments are plain pointer parameters. This is only valid for Rust ABI
-  functions compiled by this backend.
-- extern "C" functions with aggregate arguments or returns are rejected
-  (src/abi.rs). QBE's native :type aggregate return support is not wired up
-  yet; wiring it also requires teaching the object writer/ABI lowering to place
-  sret in x8 and to pass by-value aggregates according to the platform ABI.
-- ScalarPair returns (two-register returns, e.g. small tuples and u128) are
-  rejected (src/abi.rs). They need either a two-value return or a sret
-  convention plus caller/callee agreement.
-- PassMode::Cast is rejected. It covers some C ABI small-struct and integer
-  signatures and needs rustc's CastTarget lowering.
-- PassMode::IndirectUnsized is mapped to Indirect but unsized argument metadata
-  is not implemented.
-- Arg attribute extension (zext/sext) is not applied at call sites; this only
-  matters for extern C small integers.
-- Variadic calls and C variadics are not implemented (vastart is absent).
-- Rust ABI env parameters (closures, coroutines) are not implemented.
+- Rust ABI aggregate returns (PassMode::Indirect and PassMode::Pair) use a
+  hidden leading pointer parameter. This is self-consistent for functions
+  compiled by this backend, but it is not LLVM's Rust ABI (LLVM returns
+  ScalarPairs in x0/x1). Linking against LLVM-compiled core/std therefore does
+  not work for pair-returning functions; the self-hosted sysroot is M3.
+- extern "C" functions with aggregate arguments/returns are handled only for
+  PassMode::Cast with a uniform register run and no prefix registers. The
+  caller/callee pack arbitrary byte widths through an 8-byte temporary.
+  - Multi-register Cast returns (e.g. 16-byte C structs) are rejected: QBE has
+    a single return class and QBE's native :type support is not wired up.
+  - Cast targets with prefix registers (mixed integer/float layouts, some
+    HFAs) are rejected.
+  - PassMode::Indirect for extern "C" (large by-value structs, sret in x8) is
+    rejected: it needs QBE :type support.
+- ScalarPair returns for extern "C" are rejected (see above).
+- RustCall (closure) calls are flattened: the packed tuple is expanded into its
+  fields and the closure environment is passed as the first argument. Closure
+  shims themselves are not codegened (they are compiler-generated shims), so
+  user code with closures is expected to fail at link time. This is M3/M4.
+- Rust ABI env parameters, varargs, and C variadics are not implemented.
+- Arg attribute extension (zext/sext) is not applied; this matters for extern C
+  small integer arguments in unusual signatures.
+- #[track_caller] is supported: the extra FnAbi argument is passed at call
+  sites and captured on entry.
 
 ## MIR lowering
 
-- Drops are skipped for types without destructors and rejected otherwise
-  (Drop terminator in src/base.rs). Drop glue calls are M2.
-- Assert terminators branch to hlt on failure; they do not call
-  panic_bounds_check / panic / panic_const. Panic machinery is M2.
-- UnwindResume and UnwindTerminate lower to hlt. Unwinding is unsupported
-  (panic=abort only).
-- Checked arithmetic (AddWithOverflow/SubWithOverflow/MulWithOverflow) is
-  rejected. Debug builds enable overflow checks; compile with
-  -Cdebug-assertions=off -Coverflow-checks=off until M2.
-- Float-to-int casts use QBE's conversion directly; Rust requires saturating
-  casts, so out-of-range values are wrong (FIXME in src/base.rs).
-- Statics and aggregate constants are not emitted. This includes string
-  literals, panics with messages, vtables, and most promoted constants.
-- Function pointer constants (Scalar::Ptr constants) are rejected.
-- Enums: Rvalue::Discriminant, SetDiscriminant, non-zero variant construction
-  and enum layouts are not implemented. Only variant 0 of an ADT can be built.
-- Slices/str/fat pointers: unsizing (Rvalue::Unsize/PointerCoercion), slice
-  indexing (Index on unsized), PtrMetadata, and unsized constants are rejected.
-- i128/u128 scalars and 128-bit constants are rejected (QBE has no 128-bit
-  scalar class; needs a two-register convention).
-- f16/f16b/f128 are rejected (QBE has no such types).
-- Coroutines/generators, Yield and CoroutineDrop are rejected.
-- Inline assembly is rejected.
-- Global asm is rejected.
-- Tail calls are rejected.
-- MIR Retag, PlaceMention, FakeRead, AscribeUserType, Coverage and
-  ConstEvalCounter are ignored (they are no-ops for this backend), as are
-  StorageLive/StorageDead (all locals live in one frame for the whole function).
-- ThreadLocalRef is rejected (TLS is M4).
-- ShallowInitBox (Box::new without moving) is rejected.
+Implemented: scalar and float arithmetic/comparisons/casts, checked arithmetic
+(Add/Sub/MulWithOverflow), statics and data with relocations, vtables, drops
+and drop glue, direct-tag and niche enums (read and write), aggregate
+construction/copy/repeat, pair values (tuple/&str/slice) as memory pairs,
+unsizing to slices and trait objects, function pointer constants, and
+track_caller.
+
+Still missing or partial:
+
+- i128/u128 scalars, constants, arithmetic and ABI. This is the current M3
+  blocker (core uses 128-bit integer code unconditionally).
+- f16/f16b/f128 and SIMD/vector types (QBE has no such scalar classes).
+- Atomics (core::sync::atomic intrinsics) and thread-local storage.
+- Panic messages: Assert failures branch to hlt instead of calling
+  panic_bounds_check / panic_const / panic. Unwinding is unsupported
+  (panic=abort only). panic! with formatting needs statics, fat pointers and
+  the formatting machinery; not implemented.
+- Box/ShallowInitBox/BoxDerefTransmute beyond the reinterpret case.
+- Coroutines/generators, Yield, CoroutineDrop, async drop.
+- Inline assembly and global_asm (both rejected).
+- Tail calls (rejected).
+- Niche-encoded fieldless variant construction uses a canonical zero value for
+  the untagged variant. This is correct for pointer/bool/nonzero niches but is
+  not proven for every niche; constructing other tag values uses niche_start.
+- Value-level Rvalue::Ref/RawPtr to unsized places only supports the simple
+  deref-of-fat-pointer form; projected unsized metadata is rejected.
+- Aggregate constants: Indirect and Slice constants are supported; other
+  aggregate constant forms are rejected.
+- MIR Retag, PlaceMention, FakeRead, AscribeUserType, Coverage,
+  ConstEvalCounter, StorageLive/Dead, Nop and BackwardIncompatibleDropHint are
+  ignored (no-ops for this backend).
 
 ## Linkage, data and relocation
 
-- Every function is exported. Weak/linkonce/linkonce_odr and availability
-  linkage are not implemented, so multiple crates instantiating the same
-  generic can produce duplicate strong symbols (M4). Single codegen unit builds
-  avoid most of this.
-- String/promoted/data relocations are not emitted because statics are not
-  implemented.
-- global_allocator / codegen_allocator is unimplemented (M3, needs sysroot).
-- DLL import/export storage classes and visibility are not implemented.
+- Every function and static is exported. Weak/linkonce/linkonce_odr and
+  visibility are not implemented; multiple crates instantiating the same
+  generic can produce duplicate strong symbols (M4). Use
+  -Ccodegen-units=1 as a workaround.
+- TLS statics are rejected (M4).
+- global_allocator is implemented: __rust_alloc/__rust_dealloc/
+  __rust_realloc/__rust_alloc_zeroed wrappers call the __rdl_* defaults.
+- String/promoted data and vtable allocations are emitted with relocations.
 
 ## Optimization / codegen units
 
-- Codegen units are supported (each becomes its own QBE module), but the only
-  tested configuration is -Ccodegen-units=1.
-- No cross-CGU inlining or LTO. LTO is rejected in CodegenBackend::init.
-- QBE performs its own promotion/loadopt/gvn; the backend does no MIR- or
-  IL-level optimization of its own.
+- Codegen units are supported (one QBE module each), but only
+  -Ccodegen-units=1 is tested.
+- No LTO (rejected), no cross-CGU inlining, no debug info.
+- QBE runs its own promotion/loadopt/gvn; the backend does no IL optimization.
 
 ## Targets
 
-- Only aarch64-apple-darwin. The qbe.mbt C ABI emits arm64 Mach-O objects; ELF
-  assembly is exposed but no target support/validation exists. Other arches are
-  not rejected consistently yet (target_config is permissive for non-Apple
-  aarch64).
+- Only aarch64-apple-darwin. The qbe.mbt C ABI emits arm64 Mach-O; ELF support
+  is exposed but untested and no other target is validated.
 
 ## Standard library / sysroot
 
-- No self-hosted sysroot. Crates link against the rustup-provided core and
-  compiler_builtins, which were compiled by LLVM and use the platform C ABI; the
-  Rust ABI convention above only matches for scalar signatures. std/alloc
-  programs therefore do not work yet (M3).
-- -Zbuild-std support, a sysroot builder, cargo-qbe's RUSTFLAGS/sysroot
-  injection, and the y.sh build_system are M3/M5.
+- No self-hosted sysroot is produced yet. docs/m3-progress.md records the
+  current attempt: core compilation with -Zbuild-std=core gets as far as i128,
+  and compiler_builtins is currently built by LLVM (with
+  QBE_MBT_SKIP_HOST_TOOLS=1) because our backend cannot lower its i128 code.
+- Build scripts and proc macros are compiled by the real compiler, not this
+  backend (the wrapper detects build_script_build/build_script_main/
+  compiler_builtins/proc-macro invocations).
+- No sysroot installation, no -Zbuild-std automation in y.sh, no
+  cargo-qbe sysroot RUSTFLAGS injection.
 
 ## Debug info / diagnostics
 
-- No debug info (-Cdebuginfo is ignored). QBE has no DWARF emission.
-- Backend source spans are only used in fatal diagnostics; IL has no source
-  locations.
-- Renderable errors from qbe.mbt are forwarded with the IL appended to the
-  message.
+- No debug info and no source locations in IL.
+- qbe.mbt diagnostics are forwarded with the IL appended to fatal messages.
+- The backend keeps QBE_MBT_DUMP_IL / QBE_MBT_SAVE_IL debugging hooks.
 
 ## Build / test infrastructure
 
-- y.sh implements build/release/test/fmt/clean/dist only. cg_clif's build_system
-  crate (test runner library, sysroot builder, CI helpers) is not ported yet.
-- CI runs a single macOS arm64 job; no test matrix, no benchmarks, no
-  cross-compilation checks.
+- y.sh implements build/release/test/fmt/clean/dist. The cg_clif-style
+  build_system crate (sysroot builder, test runner library, CI helpers) is not
+  ported yet (M5).
+- CI is a single macOS arm64 job (build + FFI tests + tests/run-pass).
+- tests/run-pass covers arithmetic, aggregates, scalar edge cases, statics,
+  drops, enums, pair values and checked arithmetic.

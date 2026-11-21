@@ -100,18 +100,15 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
     let cgu = tcx.codegen_unit(cgu_name);
     let mono_items = cgu.items_in_deterministic_order(tcx);
 
-    let mut module = make_module(tcx, cgu_name.as_str());
-    super::predefine_mono_items(tcx, &mut module.module, &mono_items);
+    let mut cx = crate::base::CodegenCx::new(tcx, crate::module::QbeModule::new(cgu_name.as_str()));
+    super::predefine_mono_items(tcx, &mut cx.module, &mono_items);
     for (mono_item, _item_data) in mono_items {
         match mono_item {
             MonoItem::Fn(instance) => {
-                crate::base::codegen_fn(tcx, &mut module.module, instance);
+                crate::base::codegen_fn(&mut cx, instance);
             }
             MonoItem::Static(def_id) => {
-                crate::constant::codegen_static(
-                    &mut crate::base::CodegenCx::new(tcx, crate::module::QbeModule::new("dummy")),
-                    def_id,
-                );
+                crate::constant::codegen_static(&mut cx, def_id);
             }
             MonoItem::GlobalAsm(_item_id) => {
                 // FIXME(qbe-mbt): global_asm! support (assemble with the system
@@ -121,7 +118,15 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
         }
     }
 
-    module
+    cx.consts.finalize(tcx);
+    for line in cx.consts.take_data() {
+        cx.module.add_data(&line);
+    }
+
+    AotModule {
+        producer: make_module(tcx, "").producer,
+        module: cx.module,
+    }
 }
 
 fn compile_cgu(
@@ -149,11 +154,12 @@ impl ExtraBackendMethods for AotDriver {
         module_name: &str,
         methods: &[AllocatorMethod],
     ) -> Self::Module {
-        // FIXME(qbe-mbt): rustc calls this when a crate defines/uses the global
-        // allocator; it must emit the __rust_alloc* shim. Port cg_clif
-        // src/allocator.rs (M3, needs the custom sysroot).
-        let _ = (tcx, module_name, methods);
-        unimplemented!("qbe-mbt: codegen_allocator is not implemented yet (M3)")
+        let mut module = crate::module::QbeModule::new(module_name);
+        crate::allocator::codegen(tcx, &mut module, methods);
+        AotModule {
+            producer: format!("rustc_codegen_qbe_mbt {}", env!("CARGO_PKG_VERSION")),
+            module,
+        }
     }
 
     fn compile_codegen_unit(

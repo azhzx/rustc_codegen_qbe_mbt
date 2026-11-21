@@ -42,10 +42,29 @@ fn main() -> ExitCode {
     let real = env::var_os("QBE_REAL_RUSTC").unwrap_or_else(|| OsString::from("rustc"));
     let backend = locate_backend();
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
-    args.push(OsString::from(format!(
-        "-Zcodegen-backend={}",
-        backend.display()
-    )));
+
+    // Build scripts and proc macros run on the host and link the precompiled
+    // standard library. They must not use this backend (there is no self-hosted
+    // sysroot yet); cargo already builds them for the host.
+    let mut is_host_tool = false;
+    for window in args.windows(2) {
+        if window[0] == "--crate-name"
+            && (window[1] == "build_script_build"
+                || window[1] == "build_script_main"
+                || window[1] == "compiler_builtins")
+        {
+            is_host_tool = true;
+        }
+        if window[0] == "--crate-type" && window[1].to_string_lossy().contains("proc-macro") {
+            is_host_tool = true;
+        }
+    }
+    if !(is_host_tool && env::var_os("QBE_MBT_SKIP_HOST_TOOLS").is_some()) {
+        args.push(OsString::from(format!(
+            "-Zcodegen-backend={}",
+            backend.display()
+        )));
+    }
     match Command::new(real).args(&args).status() {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
         Err(err) => {

@@ -23,12 +23,15 @@ for src in "$root"/tests/run-pass/*.rs; do
     name="$(basename "$src" .rs)"
     echo "== $name"
     cd "$root"
+    case "$name" in
+        *_checked) extra="-Cdebug-assertions=on -Coverflow-checks=on" ;;
+        *) extra="-Cdebug-assertions=off -Coverflow-checks=off" ;;
+    esac
     if ! rustc --crate-type=staticlib \
         -Zcodegen-backend="$backend" \
         -Cpanic=abort \
-        -Cdebug-assertions=off \
-        -Coverflow-checks=off \
         -Ccodegen-units=1 \
+        $extra \
         -o "$tmp/lib$name.a" "$src"; then
         echo "FAIL: $name (compile)" >&2
         status=1

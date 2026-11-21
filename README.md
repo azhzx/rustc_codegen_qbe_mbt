@@ -18,24 +18,35 @@ Only aarch64-apple-darwin is supported today.
 | --- | --- | --- |
 | M0 | Backend loads, produces a valid object for an empty crate | done |
 | M1 | Scalar Rust: ints/floats, arithmetic, casts, comparisons, branches, switch, calls, recursion, no_std staticlibs | done |
-| M2 | Aggregates by value, arrays, blits, indirect arguments, sret convention | partial |
-| M2 | Drops, panic machinery, statics/data, enums, ScalarPair returns | todo |
-| M3 | Self-hosted sysroot (build-std), core/alloc/std, slices/str/Vec | todo |
-| M4 | Weak/linkonce linkage, TLS, atomics, global_allocator, extern C aggregates (QBE :type), inline asm | todo |
-| M5 | Full build_system, CI matrix, docs, optional JIT | todo |
+| M2 | Aggregates by value, arrays, blits, indirect arguments, sret convention | done |
+| M2 | Statics/data/vtables, drops, checked arithmetic, enums, ScalarPair values (&str/slices/tuples), unsizing | done |
+| M2 | Panic messages/unwinding, i128/u128, SIMD, atomics, TLS | partial |
+| M3 | Self-hosted sysroot (build-std), core/alloc/std | blocked at i128; see docs/m3-progress.md |
+| M4 | Weak/linkonce linkage, TLS, atomics, extern C aggregates (QBE :type), inline asm | todo |
+| M5 | Full build_system, CI matrix, docs, optional JIT | partial (y.sh, wrappers, CI, docs) |
 
 What works end to end today: no_std staticlibs compiled by this backend and
 linked from C, covering integer/float arithmetic, casts, comparisons, loops,
-switch, recursion, direct and indirect calls, structs passed by value and
-returned by value (Rust ABI), arrays, and aggregate copies. See
-tests/run-pass.
+switch, recursion, direct and indirect calls, structs/tuples passed and
+returned by value (Rust ABI), arrays, &str/slices, statics with relocations,
+function pointers, destructors, enums (including niche-encoded Option<&T>),
+checked arithmetic, and trait-object vtables. Eight run-pass tests cover these
+areas. See tests/run-pass.
 
 What does not work yet: standard library programs (there is no self-hosted
-sysroot), destructors, panic messages (assert failures trap), statics and
-constant aggregates, enums/discriminants, i128/f16/f128, unwinding, atomics,
-TLS, SIMD, inline assembly, debug info, LTO and weak linkage. Every unsupported
-path either reports a fatal diagnostic or carries a FIXME comment; see
-docs/limitations.md.
+sysroot; core compilation currently stops at i128), panic messages (assert
+failures trap), i128/f16/f128, unwinding, atomics, TLS, SIMD, inline assembly,
+debug info, LTO, weak linkage and closure shims. Every unsupported path either
+reports a fatal diagnostic or carries a FIXME comment; see
+docs/limitations.md and docs/m3-progress.md.
+
+## Standard library bring-up (M3, in progress)
+
+src/rustc-qbe.rs can drive a -Zbuild-std=core build. Set
+QBE_MBT_SKIP_HOST_TOOLS=1 so build scripts, proc macros and compiler_builtins
+are compiled by the real compiler (LLVM) while core itself uses this backend.
+The current build reaches core's first i128 operation and stops; the full
+command and the list of fixed blockers are in docs/m3-progress.md.
 
 ## Requirements
 

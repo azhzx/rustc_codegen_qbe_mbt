@@ -228,6 +228,20 @@ impl QbeFunction {
         }
     }
 
+    /// Emit an SSA phi. Each predecessor must name a block and a value defined
+    /// in that predecessor.
+    pub fn emit_phi(&mut self, ty: QbeType, incoming: &[(QbeBlock, QbeValue)]) -> QbeValue {
+        let to = self.new_temp(ty);
+        let tos = self.op_name(&to);
+        let args = incoming
+            .iter()
+            .map(|(b, v)| format!("@b{} {}", b.0, self.op_name(v)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.emit_raw(format!("\t{tos} ={} phi {args}", ty.class()));
+        to
+    }
+
     pub fn jmp(&mut self, b: QbeBlock) {
         self.emit_raw(format!("\tjmp @b{}", b.0));
     }

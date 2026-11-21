@@ -41,6 +41,7 @@ use rustc_target::spec::{Arch, Os};
 use crate::prelude::*;
 
 mod abi;
+mod allocator;
 mod base;
 mod cast;
 mod common;

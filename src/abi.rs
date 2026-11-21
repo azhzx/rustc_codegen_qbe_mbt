@@ -32,6 +32,14 @@ pub(crate) enum QbeArgMode {
     Pair(QbeType, QbeType, Size),
     /// Passed by reference: one pointer argument.
     Indirect,
+    /// C ABI cast target: a run of uniform scalar registers (integer or float).
+    /// Currently only prefix-free uniform casts are supported.
+    Cast {
+        unit: QbeType,
+        unit_size: u64,
+        count: usize,
+        base_offset: u64,
+    },
 }
 
 pub(crate) fn arg_mode<'tcx>(
@@ -60,10 +68,38 @@ pub(crate) fn arg_mode<'tcx>(
         },
         // FIXME(qbe-mbt): PassMode::Cast (C ABI small structs, some small
         // integer APIs) needs the rustc CastTarget lowering; M2.
-        PassMode::Cast { .. } => {
-            tcx.sess.dcx().fatal(
-                "qbe-mbt: PassMode::Cast is not implemented yet (M2); this function signature cannot be compiled",
-            )
+        PassMode::Cast { ref cast, .. } => {
+            // FIXME(qbe-mbt): only prefix-free uniform casts are implemented.
+            // Mixed prefix/rest casts and HFA (float) casts need the full
+            // rustc CastTarget lowering (M4).
+            if !cast.prefix.is_empty() {
+                tcx.sess.dcx().fatal(
+                    "qbe-mbt: PassMode::Cast with prefix registers is not implemented yet (M4)",
+                );
+            }
+            let reg = cast.rest.unit;
+            let unit_size = reg.size.bytes();
+            let total = cast.rest.total.bytes();
+            if unit_size == 0 || total % unit_size != 0 {
+                tcx.sess.dcx().fatal("qbe-mbt: invalid uniform cast target");
+            }
+            let unit = match (reg.kind, unit_size) {
+                // Integer registers are always passed in an x register. The
+                // callee/caller pack/unpack non-power-of-two byte widths
+                // through an 8-byte temporary (C ABI pads the value).
+                (rustc_abi::RegKind::Integer, 1..=8) => QbeType::I64,
+                (rustc_abi::RegKind::Float, 4) => QbeType::F32,
+                (rustc_abi::RegKind::Float, 8) => QbeType::F64,
+                (kind, size) => tcx.sess.dcx().fatal(format!(
+                    "qbe-mbt: unsupported cast register {kind:?} of size {size}"
+                )),
+            };
+            QbeArgMode::Cast {
+                unit,
+                unit_size,
+                count: (total / unit_size) as usize,
+                base_offset: cast.rest_offset.unwrap_or(rustc_abi::Size::ZERO).bytes(),
+            }
         }
         PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => QbeArgMode::Indirect,
     }
@@ -75,6 +111,44 @@ pub(crate) struct QbeFnSig {
     pub ret: Option<QbeType>,
     /// Number of leading hidden sret parameters (0 or 1).
     pub sret: bool,
+}
+
+/// If the return value uses the C ABI Cast mode with a single uniform
+/// register, return (unit type, unit byte size, offset). Multi-register returns
+/// are not representable in QBE's single return class yet.
+pub(crate) fn cast_return_info<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+) -> Option<(QbeType, u64, u64)> {
+    let PassMode::Cast { cast, .. } = &fn_abi.ret.mode else {
+        return None;
+    };
+    if !cast.prefix.is_empty() {
+        tcx.sess
+            .dcx()
+            .fatal("qbe-mbt: Cast returns with prefix registers are not implemented yet (M4)");
+    }
+    let reg = cast.rest.unit;
+    let unit_size = reg.size.bytes();
+    let total = cast.rest.total.bytes();
+    if total > 8 {
+        tcx.sess
+            .dcx()
+            .fatal("qbe-mbt: multi-register Cast returns are not implemented yet (M4)");
+    }
+    let unit = match (reg.kind, unit_size) {
+        (rustc_abi::RegKind::Integer, 1..=8) => QbeType::I64,
+        (rustc_abi::RegKind::Float, 4) => QbeType::F32,
+        (rustc_abi::RegKind::Float, 8) => QbeType::F64,
+        (kind, size) => tcx.sess.dcx().fatal(format!(
+            "qbe-mbt: unsupported cast return register {kind:?} of size {size}"
+        )),
+    };
+    Some((
+        unit,
+        unit_size,
+        cast.rest_offset.unwrap_or(rustc_abi::Size::ZERO).bytes(),
+    ))
 }
 
 pub(crate) fn ret_mode<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<QbeType> {
@@ -91,21 +165,26 @@ pub(crate) fn ret_mode<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) 
         // need a two-value return, which QBE IR cannot express. Our convention
         // will use a hidden sret pointer; callers/callees compiled by this
         // backend agree, but LLVM-compiled code does not (custom sysroot is M3).
-        PassMode::Pair(_, _) => tcx
-            .sess
-            .dcx()
-            .fatal("qbe-mbt: ScalarPair returns are not implemented yet (M3)"),
-        PassMode::Cast { .. } => tcx
-            .sess
-            .dcx()
-            .fatal("qbe-mbt: Cast returns are not implemented yet (M2)"),
+        // Two-register Rust ABI returns (slices, &str, small tuples) use our
+        // hidden-pointer convention internally so they return through memory.
+        // This is self-consistent for Rust ABI functions compiled by this
+        // backend; extern C pair returns are rejected below.
+        PassMode::Pair(_, _) => None,
+        PassMode::Cast { .. } => Some(
+            cast_return_info(tcx, fn_abi)
+                .expect("Cast return without cast info")
+                .0,
+        ),
         PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => None,
     }
 }
 
 /// Whether the return value is passed through a hidden pointer.
 pub(crate) fn ret_is_indirect<'tcx>(fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
-    matches!(fn_abi.ret.mode, PassMode::Indirect { .. })
+    matches!(
+        fn_abi.ret.mode,
+        PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } | PassMode::Pair(_, _)
+    )
 }
 
 pub(crate) fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> QbeFnSig {
@@ -151,6 +230,12 @@ pub(crate) fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>)
             QbeArgMode::Indirect => {
                 let n = params.len();
                 params.push((format!("p{n}"), QbeType::Ptr));
+            }
+            QbeArgMode::Cast { unit, count, .. } => {
+                for _ in 0..count {
+                    let n = params.len();
+                    params.push((format!("p{n}"), unit));
+                }
             }
         }
     }
