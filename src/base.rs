@@ -2462,11 +2462,6 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         );
                     }
                 };
-                if let mir::AggregateKind::Adt(_, variant, _args, _user_ty, _field) = &**kind {
-                    if matches!(layout.variants, rustc_abi::Variants::Multiple { .. }) {
-                        self.codegen_set_discriminant(place, *variant);
-                    }
-                }
                 let array_elem_size = match ty.kind() {
                     ty::Array(elem, _) => Some(self.layout_of(*elem).size.bytes()),
                     _ => None,
@@ -3018,15 +3013,44 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 // enums) is represented by that scalar.
                 if common::ty_scalar_qbe_type(self.tcx, target_ty).is_some() {
                     let layout = self.layout_of(target_ty);
-                    if ops.len() == 1
-                        && !matches!(layout.variants, rustc_abi::Variants::Multiple { .. })
-                    {
-                        return self.operand_scalar(ops.iter().next().unwrap());
-                    }
                     let variant = match &**kind {
                         mir::AggregateKind::Adt(_, variant, _, _, _) => Some(*variant),
                         _ => None,
                     };
+                    if ops.len() == 1 {
+                        if layout.size.bytes() <= 1 {
+                            if let (
+                                Some(variant),
+                                rustc_abi::Variants::Multiple { tag_encoding, .. },
+                            ) = (variant, &layout.variants)
+                            {
+                                match tag_encoding {
+                                    rustc_abi::TagEncoding::Direct => {
+                                        let value = layout
+                                            .ty
+                                            .discriminant_for_variant(self.tcx, variant)
+                                            .unwrap()
+                                            .val;
+                                        return QbeValue::Int(value as u64 as i64);
+                                    }
+                                    rustc_abi::TagEncoding::Niche {
+                                        untagged_variant,
+                                        niche_variants,
+                                        niche_start,
+                                    } => {
+                                        if variant != *untagged_variant {
+                                            let rel =
+                                                variant.as_u32() - niche_variants.start.as_u32();
+                                            return QbeValue::Int(
+                                                (rel as u128 + *niche_start) as u64 as i64,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return self.operand_scalar(ops.iter().next().unwrap());
+                    }
                     return match &layout.variants {
                         rustc_abi::Variants::Single { .. } => QbeValue::Int(0),
                         rustc_abi::Variants::Multiple {
