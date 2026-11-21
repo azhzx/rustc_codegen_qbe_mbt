@@ -3004,6 +3004,10 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 self.fatal("qbe-mbt: Rvalue::Repeat is not implemented yet (M2)");
             }
             mir::Rvalue::Aggregate(kind, ops) => {
+                if let mir::AggregateKind::RawPtr(..) = &**kind {
+                    // A thin raw pointer: the metadata operand is a ZST.
+                    return self.operand_scalar(ops.iter().next().unwrap());
+                }
                 // An aggregate whose ABI representation is a single scalar
                 // (newtype structs, single-field variants, niche-encoded
                 // enums) is represented by that scalar.
@@ -4316,6 +4320,20 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             "ptr_metadata" => {
                 let meta = self.operand_metadata(&args[0]);
                 write(self, meta);
+            }
+            "aggregate_raw_ptr" => {
+                let data = self.operand_scalar(&args[0]);
+                let dest_ty = self.place_ty(destination);
+                let layout = self.layout_of(dest_ty);
+                if layout.size.bytes() <= 8 {
+                    write(self, data);
+                } else {
+                    let meta = self.operand_scalar(&args[1]);
+                    let (addr, _) = self.place_addr(destination);
+                    self.store_typed(addr.clone(), QbeType::Ptr, data);
+                    let hi = self.add_off(addr, 8);
+                    self.store_typed(hi, QbeType::Ptr, meta);
+                }
             }
             "unchecked_funnel_shl" | "unchecked_funnel_shr" | "funnel_shl" | "funnel_shr" => {
                 let ty = self.operand_ty(&args[0]);
