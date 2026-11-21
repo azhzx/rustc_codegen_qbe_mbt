@@ -48,6 +48,7 @@ fn main() -> ExitCode {
     // sysroot yet); cargo already builds them for the host.
     let mut is_host_tool = false;
     let mut is_dep = false;
+    let mut is_sysroot_crate = false;
     let dep_denylist = [
         "libc",
         "memchr",
@@ -78,6 +79,9 @@ fn main() -> ExitCode {
             if dep_denylist.contains(&name.as_ref()) {
                 is_dep = true;
             }
+            if matches!(name.as_ref(), "core" | "alloc" | "std") {
+                is_sysroot_crate = true;
+            }
         }
         if window[0] == "--crate-type" && window[1].to_string_lossy().contains("proc-macro") {
             is_host_tool = true;
@@ -96,6 +100,12 @@ fn main() -> ExitCode {
         // LLVM-built dependencies must instantiate their own shared generics;
         // otherwise they leave drop glue for std to define, and the QBE std
         // build does not necessarily collect those shims.
+        args.push(OsString::from("-Zshare-generics=off"));
+    }
+    if is_sysroot_crate {
+        // The self-hosted core/alloc/std must also instantiate their own
+        // generics; otherwise vtable entries can reference functions that no
+        // downstream crate defines (the binary link blocker).
         args.push(OsString::from("-Zshare-generics=off"));
     }
     if !(is_host_tool && env::var_os("QBE_MBT_SKIP_HOST_TOOLS").is_some()) {
