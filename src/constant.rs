@@ -33,6 +33,7 @@ pub(crate) struct ConstantCx {
     defined: FxHashSet<TodoItem>,
     next_anon: u32,
     data: Vec<String>,
+    weak_statics: Vec<String>,
 }
 
 impl ConstantCx {
@@ -44,6 +45,7 @@ impl ConstantCx {
             defined: FxHashSet::default(),
             next_anon: 0,
             data: Vec::new(),
+            weak_statics: Vec::new(),
         }
     }
 
@@ -148,7 +150,7 @@ impl ConstantCx {
                         )),
                     };
                     let symbol = self.alloc_symbol(alloc_id);
-                    self.render_alloc(tcx, &symbol, alloc.inner(), false)
+                    self.render_alloc(tcx, &symbol, alloc.inner(), false, false, None)
                 }
                 TodoItem::Static(def_id) => {
                     // FIXME(qbe-mbt): thread-local data needs the QBE thread
@@ -157,7 +159,29 @@ impl ConstantCx {
                     // ThreadLocalRef fallback (single-threaded only).
                     let alloc = tcx.eval_static_initializer(def_id).unwrap();
                     let symbol = self.static_symbol(tcx, def_id);
-                    self.render_alloc(tcx, &symbol, alloc.inner(), true)
+                    let attrs = tcx.codegen_fn_attrs(def_id);
+                    let thread = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
+                    let linkage = attrs
+                        .linkage
+                        .map(|l| format!("{l:?}"))
+                        .unwrap_or_else(|| "External".to_owned());
+                    let weak = matches!(
+                        linkage.as_str(),
+                        "LinkOnceAny" | "LinkOnceODR" | "WeakAny" | "WeakODR"
+                    );
+                    if weak {
+                        self.weak_statics.push(symbol.clone());
+                    }
+                    let export = linkage != "Internal";
+                    let section = attrs.link_section.map(|s| s.to_string());
+                    self.render_alloc(
+                        tcx,
+                        &symbol,
+                        alloc.inner(),
+                        export,
+                        thread,
+                        section.as_deref(),
+                    )
                 }
             };
             self.data.push(text);
@@ -169,12 +193,18 @@ impl ConstantCx {
         std::mem::take(&mut self.data)
     }
 
+    pub(crate) fn take_weak_statics(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.weak_statics)
+    }
+
     fn render_alloc(
         &mut self,
         tcx: TyCtxt<'_>,
         symbol: &str,
         alloc: &rustc_middle::mir::interpret::Allocation,
         export: bool,
+        thread: bool,
+        section: Option<&str>,
     ) -> String {
         let len = alloc.len();
         let bytes = alloc.inspect_with_uninit_and_ptr_outside_interpreter(0..len);
@@ -236,8 +266,14 @@ impl ConstantCx {
         }
 
         let mut out = String::new();
+        if let Some(section) = section {
+            out.push_str(&format!("section \"{section}\"\n"));
+        }
         if export {
             out.push_str("export ");
+        }
+        if thread {
+            out.push_str("thread ");
         }
         out.push_str("data ");
         out.push_str(&dollar(symbol));

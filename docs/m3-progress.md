@@ -51,9 +51,10 @@ std:
   sysroot.
 - SIMD values (e.g. Simd<i8, 16>) use the memory/indirect ABI fallback because
   QBE has no vector registers; this is not the platform ABI.
-- Thread-local statics are emitted as ordinary globals (single-threaded
-  semantics). The real Mach-O TLS sections/relocations are not ported to the
-  direct object writer yet; see docs/limitations.md.
+- Thread-local statics are real (QBE "thread" data plus "thread $sym"
+  references). The direct object writer has no TLS sections, so modules that
+  contain TLS are compiled through QBE's assembly emitter and the system
+  assembler (cc -c) instead; see driver/aot.rs.
 
 ## Implemented for the self-hosted core/alloc
 
@@ -95,10 +96,10 @@ Starting from M1/M2, core and alloc forced:
 1. SIMD intrinsics (simd_bitmask and the rest of the portable-simd family)
    plus scalarization or vector support and the real vector ABI.
 2. catch_unwind intrinsic lowering for the panic=abort strategy.
-3. Atomics are currently plain load/store/RMW sequences (see the FIXME in
-   codegen_intrinsic); real atomic instructions/orderings are M4.
-4. TLS: real __thread_vars/__thread_data emission plus TLVP relocations in
-   qbe.mbt's object writer; currently single-threaded globals.
+3. Atomics: 32/64-bit/pointers use OSAtomic CAS loops; 8/16-bit and i128 are
+   still plain (FIXME), and OSAtomic is deprecated.
+4. TLS uses the assembly path; native TLS sections in the direct object writer
+   are still TODO.
 5. Panic formatting/unwinding paths (currently traps/hlt and panic=abort only).
 6. Sysroot installer + cargo-qbe integration + a std smoke test.
 

@@ -52,6 +52,7 @@ fn emit_module(
     kind: ModuleKind,
     name: String,
 ) -> Result<CompiledModule, String> {
+    let weak_symbols = module.weak_symbols.clone();
     let mut il = module.emit_il();
     if il.trim().is_empty() {
         // A codegen unit can legitimately contain no functions (empty crate,
@@ -64,21 +65,62 @@ fn emit_module(
     if let Some(path) = std::env::var_os("QBE_MBT_SAVE_IL") {
         let _ = std::fs::write(&path, &il);
     }
-    let object_bytes = qbe_mbt_ffi::compile_object(&il)
-        .map_err(|e| format!("qbe.mbt object emission failed:\n{e}\n--- IL ---\n{il}"))?;
-
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
     if let Some(parent) = tmp_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let file = File::create(&tmp_file)
-        .map_err(|err| format!("error creating object file {}: {err}", tmp_file.display()))?;
-    let mut file = BufWriter::new(file);
-    use std::io::Write;
-    file.write_all(&object_bytes)
-        .map_err(|err| format!("error writing object file: {err}"))?;
-    file.flush()
-        .map_err(|err| format!("error writing object file: {err}"))?;
+
+    // The direct object writer does not implement Mach-O TLS sections yet.
+    // Modules that reference thread-local data go through QBE's assembly
+    // emitter and the system assembler instead.
+    if il.contains("thread ") || il.contains("section \"") || !weak_symbols.is_empty() {
+        let asm = qbe_mbt_ffi::compile_asm(&il, "m")
+            .map_err(|e| format!("qbe.mbt assembly emission failed:\n{e}\n--- IL ---\n{il}"))?;
+        // QBE quotes section names; the Mach-O assembler wants them bare.
+        let mut asm = asm
+            .lines()
+            .map(|line| {
+                if line.starts_with(".section \"") && line.ends_with('"') {
+                    format!(".section {}", &line[10..line.len() - 1])
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        asm.push('\n');
+        for symbol in &weak_symbols {
+            asm.push_str(&format!(".weak_definition _{symbol}\n"));
+        }
+        let asm_path = tmp_file.with_extension("s");
+        std::fs::write(&asm_path, &asm)
+            .map_err(|err| format!("error writing assembly file {}: {err}", asm_path.display()))?;
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "/usr/bin/cc".into());
+        let output = std::process::Command::new(&cc)
+            .arg("-c")
+            .arg(&asm_path)
+            .arg("-o")
+            .arg(&tmp_file)
+            .output()
+            .map_err(|err| format!("failed to run assembler {:?}: {err}", cc))?;
+        if !output.status.success() {
+            return Err(format!(
+                "assembler failed for {name}:\n{}\n--- assembly ---\n{asm}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    } else {
+        let object_bytes = qbe_mbt_ffi::compile_object(&il)
+            .map_err(|e| format!("qbe.mbt object emission failed:\n{e}\n--- IL ---\n{il}"))?;
+        let file = File::create(&tmp_file)
+            .map_err(|err| format!("error creating object file {}: {err}", tmp_file.display()))?;
+        let mut file = BufWriter::new(file);
+        use std::io::Write;
+        file.write_all(&object_bytes)
+            .map_err(|err| format!("error writing object file: {err}"))?;
+        file.flush()
+            .map_err(|err| format!("error writing object file: {err}"))?;
+    }
 
     Ok(CompiledModule {
         name,
@@ -121,6 +163,9 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
     cx.consts.finalize(tcx);
     for line in cx.consts.take_data() {
         cx.module.add_data(&line);
+    }
+    for symbol in cx.consts.take_weak_statics() {
+        cx.module.mark_weak(&symbol);
     }
 
     AotModule {

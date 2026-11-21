@@ -64,13 +64,15 @@ Still missing or partial:
 
 - f16/f16b/f128 and SIMD/vector types (QBE has no such scalar classes). SIMD
   values are passed/returned indirectly and are not element-wise lowered.
-- Atomics are lowered to plain load/store/RMW sequences (no fences), so
-  multi-threaded atomicity and ordering are not guaranteed. This is a FIXME
-  in codegen_intrinsic (M4).
-- Thread-local storage: ThreadLocalRef and thread-local statics are lowered to
-  ordinary globals, so programs are only correct single-threaded. The Mach-O
-  __thread_vars/__thread_data sections and TLVP relocations are not ported to
-  qbe.mbt's direct object writer.
+- Atomics: 32/64-bit and pointer operations (load/store/xchg/cmpxchg/RMW) use
+  libkern OSAtomic CAS loops and OSMemoryBarrier. 8/16-bit and i128 atomics
+  still use plain load/store/RMW sequences (no atomicity), a FIXME in
+  codegen_intrinsic.
+- Thread-local storage is real: thread-local statics are emitted with QBE's
+  "thread" linkage and references use "thread $sym". Because the direct
+  object writer lacks Mach-O TLS sections, modules containing TLS go through
+  QBE's assembly emitter plus the system assembler (cc -c). Non-TLS modules
+  still use the direct object writer.
 - Intrinsics not yet lowered: catch_unwind (panic=abort), portable-simd
   intrinsics (simd_bitmask is the current std blocker), float classification,
   and saturating_mul.

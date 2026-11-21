@@ -35,8 +35,8 @@ tests cover these areas. See tests/run-pass.
 
 What does not work yet: standard library programs (core and alloc build, but
 std stops at portable-simd intrinsics), panic messages (assert failures trap), f16/f128,
-unwinding, real TLS (currently single-threaded globals), atomics, SIMD
-lowering, inline assembly, debug info, LTO and weak linkage. Every unsupported
+unwinding, full atomics (32/64-bit work via OSAtomic; 8/16-bit/i128 are
+plain), SIMD lowering, inline assembly, debug info, LTO and weak linkage. Every unsupported
 path either reports a fatal diagnostic or carries a FIXME comment; see
 docs/limitations.md and docs/m3-progress.md.
 

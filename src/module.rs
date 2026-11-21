@@ -64,6 +64,8 @@ pub enum QbeValue {
     Int(i64),
     /// A global symbol reference, written as $name in the IL.
     Global(String),
+    /// A thread-local symbol reference, written as "thread $name".
+    ThreadGlobal(String),
     /// A function parameter; rendered as %p<i>.
     Param(u32),
     /// An untyped "none" reference (QBE R).
@@ -83,6 +85,7 @@ struct Line {
 pub struct QbeFunction {
     pub name: String,
     pub export: bool,
+    pub section: Option<String>,
     pub ret_ty: Option<QbeType>,
     pub params: Vec<(String, QbeType)>,
     values: Vec<QbeType>,
@@ -105,6 +108,7 @@ impl QbeFunction {
         QbeFunction {
             name,
             export,
+            section: None,
             ret_ty,
             params,
             values: Vec::new(),
@@ -128,7 +132,7 @@ impl QbeFunction {
         match v {
             QbeValue::Temp(id) => self.values[id as usize],
             QbeValue::Int(_) => QbeType::I64,
-            QbeValue::Global(_) => QbeType::Ptr,
+            QbeValue::Global(_) | QbeValue::ThreadGlobal(_) => QbeType::Ptr,
             QbeValue::Param(i) => self.params[i as usize].1,
             QbeValue::None => panic!("qbe-mbt: value_type(None)"),
         }
@@ -160,6 +164,7 @@ impl QbeFunction {
             QbeValue::Temp(id) => format!("%t{id}"),
             QbeValue::Int(i) => format!("{i}"),
             QbeValue::Global(name) => String::from("$") + &name,
+            QbeValue::ThreadGlobal(name) => String::from("thread $") + &name,
             QbeValue::Param(i) => format!("%p{i}"),
             QbeValue::None => String::new(),
         }
@@ -324,7 +329,14 @@ impl QbeFunction {
         }
     }
 
+    pub fn set_section(&mut self, section: Option<String>) {
+        self.section = section;
+    }
+
     pub fn render(&self, out: &mut String) {
+        if let Some(section) = &self.section {
+            out.push_str(&format!("section \"{section}\"\n"));
+        }
         if self.export {
             out.push_str("export ");
         }
@@ -357,6 +369,8 @@ pub struct QbeModule {
     pub name: String,
     functions: Vec<QbeFunction>,
     data: String,
+    /// Symbols that need a weak definition in the emitted object.
+    pub weak_symbols: Vec<String>,
 }
 
 impl QbeModule {
@@ -365,6 +379,7 @@ impl QbeModule {
             name: name.to_owned(),
             functions: Vec::new(),
             data: String::new(),
+            weak_symbols: Vec::new(),
         }
     }
 
@@ -383,6 +398,12 @@ impl QbeModule {
 
     pub fn function_mut(&mut self, id: usize) -> &mut QbeFunction {
         &mut self.functions[id]
+    }
+
+    pub fn mark_weak(&mut self, symbol: &str) {
+        if !self.weak_symbols.iter().any(|s| s == symbol) {
+            self.weak_symbols.push(symbol.to_owned());
+        }
     }
 
     pub fn add_data(&mut self, text: &str) {

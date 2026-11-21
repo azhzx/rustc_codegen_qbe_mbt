@@ -360,6 +360,20 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         }
     }
 
+    fn static_qbe_value(&mut self, def_id: DefId) -> QbeValue {
+        let symbol = self.consts.add_static(self.tcx, def_id);
+        if self
+            .tcx
+            .codegen_fn_attrs(def_id)
+            .flags
+            .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::THREAD_LOCAL)
+        {
+            QbeValue::ThreadGlobal(symbol)
+        } else {
+            QbeValue::Global(symbol)
+        }
+    }
+
     fn operand_scalar(&mut self, op: &Operand<'tcx>) -> QbeValue {
         match op {
             Operand::Copy(place) | Operand::Move(place) => {
@@ -438,9 +452,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         GlobalAlloc::Function { instance, .. } => {
                             QbeValue::Global(self.tcx.symbol_name(instance).name.to_string())
                         }
-                        GlobalAlloc::Static(def_id) => {
-                            QbeValue::Global(self.consts.add_static(self.tcx, def_id))
-                        }
+                        GlobalAlloc::Static(def_id) => self.static_qbe_value(def_id),
                         GlobalAlloc::VTable(ty, predicates) => {
                             QbeValue::Global(self.consts.add_vtable(self.tcx, ty, predicates))
                         }
@@ -2263,9 +2275,40 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         }
                         self.copy_place(dst, src_addr, src_size);
                     }
+                    Operand::Constant(_) => {
+                        let src_ty = self.operand_ty(op);
+                        let src_layout = self.layout_of(src_ty);
+                        let size = src_layout.size.bytes();
+                        let dst_size = self.layout_of(ty).size.bytes();
+                        if size != dst_size {
+                            self.tcx.sess.dcx().span_fatal(
+                                span,
+                                "qbe-mbt: aggregate reinterpret cast between differently sized types",
+                            );
+                        }
+                        if size == 0 {
+                            return;
+                        }
+                        let tmp = self.f.emit_alloc(size, src_layout.align.bytes().max(1));
+                        if let Some((a, b, off)) = common::layout_scalar_pair(src_layout) {
+                            let a_ty = common::scalar_to_qbe_type(self.tcx, a);
+                            let b_ty = common::scalar_to_qbe_type(self.tcx, b);
+                            let (va, vb) = self.operand_pair(op, a_ty, b_ty, off);
+                            self.store_typed(tmp.clone(), a_ty, va);
+                            let addr_b = self.add_off(tmp.clone(), off.bytes());
+                            self.store_typed(addr_b, b_ty, vb);
+                        } else if common::layout_scalar(src_layout).is_some() {
+                            let v = self.operand_scalar(op);
+                            self.store_typed(tmp.clone(), self.qbe_type_of(src_ty), v);
+                        } else {
+                            let ptr = self.operand_scalar(op);
+                            self.copy_place(tmp.clone(), ptr, size);
+                        }
+                        self.copy_place(dst, tmp, size);
+                    }
                     _ => self.tcx.sess.dcx().span_fatal(
                         span,
-                        "qbe-mbt: aggregate reinterpret cast of a constant is not implemented yet (M2)",
+                        "qbe-mbt: aggregate reinterpret cast of an unsupported operand",
                     ),
                 }
             }
@@ -2937,13 +2980,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 // codegen_aggregate_assign.
                 self.fatal("qbe-mbt: Rvalue::Aggregate reached the scalar path (M2)");
             }
-            mir::Rvalue::ThreadLocalRef(def_id) => {
-                // FIXME(qbe-mbt): QBE's Apple TLS support is not ported to the
-                // direct object writer yet (M4). This lowers thread-local
-                // statics to ordinary globals, which is only correct for
-                // single-threaded programs. Tracked in docs/limitations.md.
-                QbeValue::Global(self.consts.add_static(self.tcx, *def_id))
-            }
+            mir::Rvalue::ThreadLocalRef(def_id) => self.static_qbe_value(*def_id),
             mir::Rvalue::Discriminant(place) => self.codegen_discriminant(*place, target_ty),
             mir::Rvalue::WrapUnsafeBinder(op, _ty) => self.operand_scalar(op),
             mir::Rvalue::Reborrow(_, _, place) => {
@@ -3839,6 +3876,166 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             .emit_phi(qbe_ty, &[(zero_blk, zero_val), (shift_blk, shifted)])
     }
 
+    fn atomic_barrier(&mut self) {
+        self.f.emit_call("OSMemoryBarrier", None, &[]);
+    }
+
+    fn atomic_cas(
+        &mut self,
+        ptr: QbeValue,
+        expected: QbeValue,
+        new: QbeValue,
+        qbe_ty: QbeType,
+    ) -> QbeValue {
+        let (sym, ty) = if qbe_ty == QbeType::I64 {
+            ("OSAtomicCompareAndSwap64Barrier", QbeType::I64)
+        } else {
+            ("OSAtomicCompareAndSwap32Barrier", QbeType::I32)
+        };
+        self.f
+            .emit_call(
+                sym,
+                Some(QbeType::I32),
+                &[(ty, expected), (ty, new), (QbeType::Ptr, ptr)],
+            )
+            .unwrap()
+    }
+
+    fn atomic_compute(
+        &mut self,
+        op: &str,
+        old: QbeValue,
+        rhs: QbeValue,
+        qbe_ty: QbeType,
+        signed: bool,
+    ) -> QbeValue {
+        match op {
+            "atomic_add" | "atomic_xadd" => self.f.emit_bin("add", qbe_ty, old, rhs),
+            "atomic_sub" | "atomic_xsub" => self.f.emit_bin("sub", qbe_ty, old, rhs),
+            "atomic_and" => self.f.emit_bin("and", qbe_ty, old, rhs),
+            "atomic_or" => self.f.emit_bin("or", qbe_ty, old, rhs),
+            "atomic_xor" => self.f.emit_bin("xor", qbe_ty, old, rhs),
+            "atomic_andn" => {
+                let not = self.f.emit_bin("xor", qbe_ty, rhs, QbeValue::Int(-1));
+                self.f.emit_bin("and", qbe_ty, old, not)
+            }
+            "atomic_nand" => {
+                let and = self.f.emit_bin("and", qbe_ty, old, rhs);
+                self.f.emit_bin("xor", qbe_ty, and, QbeValue::Int(-1))
+            }
+            "atomic_max" | "atomic_min" | "atomic_umax" | "atomic_umin" => {
+                let is_max = op.ends_with("max");
+                let wide = qbe_ty == QbeType::I64;
+                let cmp = match (signed, is_max, wide) {
+                    (true, true, true) => "csgtl",
+                    (true, false, true) => "csltl",
+                    (false, true, true) => "cugtl",
+                    (false, false, true) => "cultl",
+                    (true, true, false) => "csgtw",
+                    (true, false, false) => "csltw",
+                    (false, true, false) => "cugtw",
+                    (false, false, false) => "cultw",
+                };
+                let cond = self.f.emit_bin(cmp, QbeType::I32, old.clone(), rhs.clone());
+                self.qbe_select(cond, rhs, old, qbe_ty)
+            }
+            other => self.fatal(format!("qbe-mbt: unsupported atomic RMW {other}")),
+        }
+    }
+
+    fn atomic_rmw(
+        &mut self,
+        op: &str,
+        ptr: QbeValue,
+        rhs: QbeValue,
+        qbe_ty: QbeType,
+        signed: bool,
+    ) -> QbeValue {
+        let slot = self.f.emit_alloc(8, 8);
+        let initial = self.load_typed(ptr.clone(), qbe_ty);
+        self.store_typed(slot.clone(), qbe_ty, initial);
+        let header = self.f.new_block();
+        let try_blk = self.f.new_block();
+        let fail_blk = self.f.new_block();
+        let done = self.f.new_block();
+        self.f.jmp(header);
+        self.f.switch_to_block(header);
+        let old = self.load_typed(slot.clone(), qbe_ty);
+        let new = if op == "atomic_xchg" {
+            rhs.clone()
+        } else {
+            self.atomic_compute(op, old.clone(), rhs.clone(), qbe_ty, signed)
+        };
+        self.f.jmp(try_blk);
+        self.f.switch_to_block(try_blk);
+        let ok = self.atomic_cas(ptr.clone(), old.clone(), new, qbe_ty);
+        self.f.jnz(ok, done, fail_blk);
+        self.f.switch_to_block(fail_blk);
+        let cur = self.load_typed(ptr, qbe_ty);
+        self.store_typed(slot, qbe_ty, cur);
+        self.f.jmp(header);
+        self.f.switch_to_block(done);
+        // The header value dominates the success path.
+        self.f.emit_un("copy", qbe_ty, old)
+    }
+
+    fn atomic_cmpxchg(
+        &mut self,
+        ptr: QbeValue,
+        expected: QbeValue,
+        new: QbeValue,
+        qbe_ty: QbeType,
+    ) -> (QbeValue, QbeValue) {
+        let slot = self.f.emit_alloc(8, 8);
+        let initial = self.load_typed(ptr.clone(), qbe_ty);
+        self.store_typed(slot.clone(), qbe_ty, initial);
+        let header = self.f.new_block();
+        let try_blk = self.f.new_block();
+        let fail_blk = self.f.new_block();
+        let success_blk = self.f.new_block();
+        let failure_blk = self.f.new_block();
+        let merge = self.f.new_block();
+        self.f.jmp(header);
+        self.f.switch_to_block(header);
+        let old = self.load_typed(slot.clone(), qbe_ty);
+        let eq = self.f.emit_bin(
+            if qbe_ty == QbeType::I64 {
+                "ceql"
+            } else {
+                "ceqw"
+            },
+            QbeType::I32,
+            old.clone(),
+            expected.clone(),
+        );
+        self.f.jnz(eq, try_blk, failure_blk);
+        self.f.switch_to_block(try_blk);
+        let ok = self.atomic_cas(ptr.clone(), expected.clone(), new, qbe_ty);
+        self.f.jnz(ok, success_blk, fail_blk);
+        self.f.switch_to_block(fail_blk);
+        let cur = self.load_typed(ptr, qbe_ty);
+        self.store_typed(slot, qbe_ty, cur);
+        self.f.jmp(header);
+        self.f.switch_to_block(success_blk);
+        let old_s = self.f.emit_un("copy", qbe_ty, old.clone());
+        self.f.jmp(merge);
+        self.f.switch_to_block(failure_blk);
+        let old_f = self.f.emit_un("copy", qbe_ty, old);
+        self.f.jmp(merge);
+        self.f.switch_to_block(merge);
+        let out = self
+            .f
+            .emit_phi(qbe_ty, &[(success_blk, old_s), (failure_blk, old_f)]);
+        let success = self.f.emit_phi(
+            QbeType::I32,
+            &[
+                (success_blk, QbeValue::Int(1)),
+                (failure_blk, QbeValue::Int(0)),
+            ],
+        );
+        (out, success)
+    }
+
     fn codegen_intrinsic(
         &mut self,
         name: &str,
@@ -4159,6 +4356,54 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 }
                 let qbe_ty = self.qbe_type_of(pointee);
                 let ptr = self.operand_scalar(&args[0]);
+                if qbe_ty == QbeType::I32 || qbe_ty == QbeType::I64 || qbe_ty == QbeType::Ptr {
+                    let signed = common::ty_is_signed(pointee);
+                    match name {
+                        "atomic_load" => {
+                            let v = self.load_typed(ptr, qbe_ty);
+                            self.atomic_barrier();
+                            write(self, v);
+                        }
+                        "atomic_store" => {
+                            self.atomic_barrier();
+                            let v = self.operand_scalar(&args[1]);
+                            self.store_typed(ptr, qbe_ty, v);
+                        }
+                        "atomic_fence" => self.atomic_barrier(),
+                        "atomic_xchg" => {
+                            let rhs = self.operand_scalar(&args[1]);
+                            let old = self.atomic_rmw("atomic_xchg", ptr, rhs, qbe_ty, signed);
+                            write(self, old);
+                        }
+                        "atomic_cxchg" | "atomic_cxchgweak" => {
+                            let expected = self.operand_scalar(&args[1]);
+                            let new = self.operand_scalar(&args[2]);
+                            let (old, success) = self.atomic_cmpxchg(ptr, expected, new, qbe_ty);
+                            let dest_layout = self.layout_of(self.place_ty(destination));
+                            let (dest_addr, _) = self.place_addr(destination);
+                            let off0 = dest_layout.fields.offset(0).bytes();
+                            let off1 = dest_layout.fields.offset(1).bytes();
+                            let addr0 = self.add_off(dest_addr.clone(), off0);
+                            self.store_typed(addr0, qbe_ty, old);
+                            let addr1 = self.add_off(dest_addr, off1);
+                            self.store_typed(addr1, QbeType::I8, success);
+                        }
+                        n if n.starts_with("atomic_") => {
+                            let rhs = self.operand_scalar(&args[1]);
+                            let old = self.atomic_rmw(n, ptr, rhs, qbe_ty, signed);
+                            write(self, old);
+                        }
+                        _ => {}
+                    }
+                    match target {
+                        Some(t) => {
+                            let b = self.blocks[t.index()];
+                            self.f.jmp(b);
+                        }
+                        None => self.f.emit_void0("hlt"),
+                    }
+                    return;
+                }
                 match name {
                     "atomic_load" => {
                         let v = self.load_typed(ptr, qbe_ty);
@@ -5494,14 +5739,26 @@ pub fn codegen_fn<'tcx>(cx: &mut CodegenCx<'tcx>, instance: Instance<'tcx>) {
     let symbol = tcx.symbol_name(instance).name.to_string();
     let fn_abi = common::fn_abi_of_instance(tcx, instance);
     let sig = abi::signature(tcx, fn_abi);
-    // FIXME(qbe-mbt): weak/linkonce/visibility-aware linkage and local vs
-    // exported symbol decisions (M4). Exporting everything links correctly for
-    // single-crate programs but can produce duplicate strong symbols when
-    // several crates instantiate the same generic.
+    let attrs = tcx.codegen_instance_attrs(instance.def);
+    // rustc_attr_ir is only shipped as rmeta, so match its Linkage by its
+    // stable Debug name instead of depending on the crate.
+    let linkage = attrs
+        .linkage
+        .map(|l| format!("{l:?}"))
+        .unwrap_or_else(|| "External".to_owned());
+    let weak = matches!(
+        linkage.as_str(),
+        "LinkOnceAny" | "LinkOnceODR" | "WeakAny" | "WeakODR"
+    );
+    let export = linkage != "Internal";
     let fn_id = cx
         .module
-        .declare_function(&symbol, sig.params.clone(), sig.ret, true);
+        .declare_function(&symbol, sig.params.clone(), sig.ret, export);
+    if weak {
+        cx.module.mark_weak(&symbol);
+    }
     let f = cx.module.function_mut(fn_id);
+    f.set_section(attrs.link_section.map(|s| s.to_string()));
     let mut fx = FunctionCx::new(
         tcx,
         instance,
