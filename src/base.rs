@@ -901,8 +901,52 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         self.monomorphize(ty)
     }
 
+    fn const_uint_operand(&self, op: &Operand<'tcx>) -> Option<u128> {
+        let Operand::Constant(c) = op else {
+            return None;
+        };
+        let konst = self.monomorphize(c.const_);
+        let cv = konst
+            .eval(self.tcx, ty::TypingEnv::fully_monomorphized(), c.span)
+            .ok()?;
+        match cv {
+            ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(int)) => {
+                Some(int.to_bits(int.size()))
+            }
+            _ => None,
+        }
+    }
+
+    fn reachable_blocks(&self) -> Vec<bool> {
+        let mut reachable = vec![false; self.mir.basic_blocks.len()];
+        let mut stack = vec![mir::START_BLOCK];
+        while let Some(bb) = stack.pop() {
+            if reachable[bb.index()] {
+                continue;
+            }
+            reachable[bb.index()] = true;
+            let term = self.mir[bb].terminator();
+            let next: Vec<mir::BasicBlock> = match &term.kind {
+                mir::TerminatorKind::SwitchInt { discr, targets } => {
+                    if let Some(value) = self.const_uint_operand(discr) {
+                        vec![targets.target_for_value(value)]
+                    } else {
+                        targets.all_targets().to_vec()
+                    }
+                }
+                _ => term.successors().collect(),
+            };
+            stack.extend(next);
+        }
+        reachable
+    }
+
     fn codegen_body(&mut self) {
+        let reachable = self.reachable_blocks();
         for (bb, data) in self.mir.basic_blocks.iter_enumerated() {
+            if !reachable[bb.index()] {
+                continue;
+            }
             self.f.switch_to_block(self.blocks[bb.index()]);
             for stmt in &data.statements {
                 self.codegen_statement(stmt);
@@ -4075,6 +4119,31 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         (out, success)
     }
 
+    fn ctpop64(&mut self, mut x: QbeValue) -> QbeValue {
+        let m1 = QbeValue::Int(0x5555_5555_5555_5555u64 as i64);
+        let m2 = QbeValue::Int(0x3333_3333_3333_3333u64 as i64);
+        let m4 = QbeValue::Int(0x0F0F_0F0F_0F0F_0F0Fu64 as i64);
+        let m8 = QbeValue::Int(0x0101_0101_0101_0101u64 as i64);
+        let s1 = self
+            .f
+            .emit_bin("shr", QbeType::I64, x.clone(), QbeValue::Int(1));
+        let s1 = self.f.emit_bin("and", QbeType::I64, s1, m1);
+        x = self.f.emit_bin("sub", QbeType::I64, x, s1);
+        let s2 = self
+            .f
+            .emit_bin("shr", QbeType::I64, x.clone(), QbeValue::Int(2));
+        let s2 = self.f.emit_bin("and", QbeType::I64, s2, m2.clone());
+        let x2 = self.f.emit_bin("and", QbeType::I64, x, m2);
+        x = self.f.emit_bin("add", QbeType::I64, x2, s2);
+        let s4 = self
+            .f
+            .emit_bin("shr", QbeType::I64, x.clone(), QbeValue::Int(4));
+        let s4 = self.f.emit_bin("add", QbeType::I64, x, s4);
+        x = self.f.emit_bin("and", QbeType::I64, s4, m4);
+        let x8 = self.f.emit_bin("mul", QbeType::I64, x, m8);
+        self.f.emit_bin("shr", QbeType::I64, x8, QbeValue::Int(56))
+    }
+
     fn simd_info(&mut self, ty: Ty<'tcx>) -> Option<(QbeType, u64, u64, bool)> {
         let layout = self.layout_of(ty);
         match layout.backend_repr {
@@ -4633,25 +4702,9 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     let (dest_addr, _) = self.place_addr(destination);
                     match name {
                         "ctpop" => {
-                            let lo = self
-                                .f
-                                .emit_call(
-                                    "__popcountdi2",
-                                    Some(QbeType::I32),
-                                    &[(QbeType::I64, lo)],
-                                )
-                                .unwrap();
-                            let hi = self
-                                .f
-                                .emit_call(
-                                    "__popcountdi2",
-                                    Some(QbeType::I32),
-                                    &[(QbeType::I64, hi)],
-                                )
-                                .unwrap();
-                            let sum = self.f.emit_bin("add", QbeType::I32, lo, hi);
-                            let sum =
-                                cast::int_to_int(self.f, sum, QbeType::I32, QbeType::I64, false);
+                            let lo = self.ctpop64(lo);
+                            let hi = self.ctpop64(hi);
+                            let sum = self.f.emit_bin("add", QbeType::I64, lo, hi);
                             self.store_i128(dest_addr, sum, QbeValue::Int(0));
                         }
                         n if n.starts_with("cttz") => {
@@ -4763,6 +4816,24 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         _ => ("__ctzdi2", QbeType::I64, QbeType::I32),
                     }
                 };
+                if name == "ctpop" {
+                    let v = if qbe_ty == QbeType::I64 || qbe_ty == QbeType::Ptr {
+                        v
+                    } else {
+                        cast::canon_to_l(self.f, v, qbe_ty, false)
+                    };
+                    let pop = self.ctpop64(v);
+                    let res = cast::int_to_int(self.f, pop, QbeType::I64, qbe_ty, false);
+                    write(self, res);
+                    match target {
+                        Some(t) => {
+                            let b = self.blocks[t.index()];
+                            self.f.jmp(b);
+                        }
+                        None => self.f.emit_void0("hlt"),
+                    }
+                    return;
+                }
                 let res = self.f.emit_call(sym, Some(ret_ty), &[(arg_ty, v)]);
                 let mut res = res.unwrap_or(QbeValue::Int(0));
                 if name.starts_with("ctlz") && width < 32 {
@@ -6315,6 +6386,11 @@ pub fn codegen_entry_wrapper<'tcx>(
     };
     let rustc_session::config::EntryFnType::Main { sigpipe } = entry_ty;
     let main_instance = Instance::mono(tcx, main_def_id);
+    if main_def_id.is_local()
+        && !cgu.contains_item(&rustc_middle::mono::MonoItem::Fn(main_instance))
+    {
+        return;
+    }
     if !main_def_id.is_local() && !cgu.is_primary() {
         return;
     }
@@ -6393,9 +6469,17 @@ pub fn codegen_entry_wrapper<'tcx>(
 }
 
 pub fn codegen_fn<'tcx>(cx: &mut CodegenCx<'tcx>, instance: Instance<'tcx>) {
+    codegen_fn_with_linkage(cx, instance, None);
+}
+
+pub fn codegen_fn_with_linkage<'tcx>(
+    cx: &mut CodegenCx<'tcx>,
+    instance: Instance<'tcx>,
+    linkage_override: Option<(bool, bool)>,
+) {
     let tcx = cx.tcx;
     let mir = tcx.instance_mir(instance.def);
-    codegen_fn_with_mir(cx, instance, mir);
+    codegen_fn_with_mir(cx, instance, mir, linkage_override);
 }
 
 /// Lower a function that rustc did not put in the mono-item list using the
@@ -6415,13 +6499,14 @@ pub fn codegen_fn_unoptimized<'tcx>(cx: &mut CodegenCx<'tcx>, instance: Instance
         // result is still usable.
         Err(_) => tcx.optimized_mir(def_id),
     };
-    codegen_fn_with_mir(cx, instance, mir);
+    codegen_fn_with_mir(cx, instance, mir, None);
 }
 
 pub fn codegen_fn_with_mir<'tcx>(
     cx: &mut CodegenCx<'tcx>,
     instance: Instance<'tcx>,
     mir: &'tcx mir::Body<'tcx>,
+    linkage_override: Option<(bool, bool)>,
 ) {
     let tcx = cx.tcx;
     match instance.def {
@@ -6437,6 +6522,12 @@ pub fn codegen_fn_with_mir<'tcx>(
     }
     let symbol = tcx.symbol_name(instance).name.to_string();
     let fn_abi = common::fn_abi_of_instance(tcx, instance);
+    // Generic instantiations have linkonce/ODR semantics. Emit them as weak
+    // definitions so several crates (core/std/user) may instantiate the same
+    // symbol without duplicate-symbol link errors.
+    if !instance.args.is_empty() {
+        cx.module.mark_weak(&symbol);
+    }
     let sig = abi::signature(tcx, fn_abi);
     let attrs = tcx.codegen_instance_attrs(instance.def);
     // rustc_attr_ir is only shipped as rmeta, so match its Linkage by its
@@ -6445,11 +6536,15 @@ pub fn codegen_fn_with_mir<'tcx>(
         .linkage
         .map(|l| format!("{l:?}"))
         .unwrap_or_else(|| "External".to_owned());
-    let weak = matches!(
-        linkage.as_str(),
-        "LinkOnceAny" | "LinkOnceODR" | "WeakAny" | "WeakODR"
-    );
-    let export = linkage != "Internal";
+    let (export, weak) = linkage_override.unwrap_or_else(|| {
+        (
+            linkage != "Internal",
+            matches!(
+                linkage.as_str(),
+                "LinkOnceAny" | "LinkOnceODR" | "WeakAny" | "WeakODR"
+            ),
+        )
+    });
     let fn_id = cx
         .module
         .declare_function(&symbol, sig.params.clone(), sig.ret, export);

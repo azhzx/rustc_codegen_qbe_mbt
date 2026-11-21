@@ -34,6 +34,7 @@ pub(crate) struct ConstantCx {
     next_anon: u32,
     data: Vec<String>,
     weak_statics: Vec<String>,
+    weak_static_defs: FxHashSet<DefId>,
 }
 
 impl ConstantCx {
@@ -46,6 +47,7 @@ impl ConstantCx {
             next_anon: 0,
             data: Vec::new(),
             weak_statics: Vec::new(),
+            weak_static_defs: FxHashSet::default(),
         }
     }
 
@@ -169,7 +171,7 @@ impl ConstantCx {
                         linkage.as_str(),
                         "LinkOnceAny" | "LinkOnceODR" | "WeakAny" | "WeakODR"
                     );
-                    if weak {
+                    if weak || self.weak_static_defs.contains(&def_id) {
                         self.weak_statics.push(symbol.clone());
                     }
                     let export = linkage != "Internal";
@@ -191,6 +193,10 @@ impl ConstantCx {
     /// Emit data definitions collected so far.
     pub(crate) fn take_data(&mut self) -> Vec<String> {
         std::mem::take(&mut self.data)
+    }
+
+    pub(crate) fn mark_static_weak(&mut self, def_id: DefId) {
+        self.weak_static_defs.insert(def_id);
     }
 
     pub(crate) fn take_weak_statics(&mut self) -> Vec<String> {

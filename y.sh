@@ -58,7 +58,7 @@ pub fn qbe_sysroot_build() {}
 RS
     (
         cd "$build_dir"
-        QBE_MBT_SKIP_HOST_TOOLS=1 QBE_MBT_SKIP_DEPS=1 \
+        QBE_MBT_SKIP_HOST_TOOLS=1 QBE_MBT_SKIP_DEPS=1 QBE_MBT_SYSROOT_BUILD=1 \
         QBE_MBT_BACKEND="$root/target/debug/librustc_codegen_qbe_mbt.dylib" \
         RUSTC="$root/dist/rustc-qbe" \
         QBE_REAL_RUSTC="$(rustup which --toolchain nightly-2026-11-20 rustc)" \

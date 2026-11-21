@@ -102,12 +102,6 @@ fn main() -> ExitCode {
         // build does not necessarily collect those shims.
         args.push(OsString::from("-Zshare-generics=off"));
     }
-    if is_sysroot_crate {
-        // The self-hosted core/alloc/std must also instantiate their own
-        // generics; otherwise vtable entries can reference functions that no
-        // downstream crate defines (the binary link blocker).
-        args.push(OsString::from("-Zshare-generics=off"));
-    }
     if !(is_host_tool && env::var_os("QBE_MBT_SKIP_HOST_TOOLS").is_some()) {
         args.push(OsString::from(format!(
             "-Zcodegen-backend={}",

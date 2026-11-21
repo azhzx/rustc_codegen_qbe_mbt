@@ -37,6 +37,19 @@ fn main() -> ExitCode {
             if !flags.contains("--sysroot") {
                 flags.push_str(&format!(" --sysroot={}", sysroot.display()));
             }
+            // compiler_builtins is not automatically pulled from the custom
+            // sysroot by rustc's link step; add it explicitly.
+            let libdir = sysroot.join("lib/rustlib/aarch64-apple-darwin/lib");
+            if let Ok(entries) = std::fs::read_dir(&libdir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with("libcompiler_builtins-") && name.ends_with(".rlib") {
+                        flags.push_str(&format!(" -C link-arg={}", entry.path().display()));
+                        break;
+                    }
+                }
+            }
             cmd.env("RUSTFLAGS", flags);
         }
     }

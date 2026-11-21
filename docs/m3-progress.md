@@ -142,3 +142,20 @@ and covered by tests/run-pass/09_i128.rs; core and alloc compile.
   sysroot and runs both smoke tests.
 - Remaining M5 work: binary linking (same generic-instantiation blocker), a
   portable build_system Rust crate, target matrix, optional JIT/debuginfo.
+
+## M4 progress: linkable std binaries
+
+- MIR dead-block pruning: SwitchInt on a constant discriminant keeps only the
+  reachable edge, so dead generic branches no longer materialize vtables whose
+  methods rustc did not collect.
+- Mono-item linkage is passed to codegen: Internal copies become local,
+  Hidden items become weak definitions. Generic instantiations are weak.
+- Statics that are Hidden are weak; the C main shim is emitted only in the
+  CGU that owns main.
+- compiler_builtins is linked explicitly from the custom sysroot; ctpop is
+  lowered inline (SWAR) to remove the __popcountdi2 dependency.
+- Result: a std binary with an empty main now links and runs with the
+  self-hosted sysroot. A hello-world using Vec/drop/formatting still lacks a
+  few Drop/closure items that are referenced from user code but absent from
+  the mono-item list; forcing optimized_mir for them hits rustc ICEs, so this
+  remains the M4 blocker.

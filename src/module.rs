@@ -333,6 +333,13 @@ impl QbeFunction {
         self.section = section;
     }
 
+    /// Drop blocks that have no emitted instructions (unreachable MIR blocks).
+    pub fn prune_empty_blocks(&mut self) {
+        let first = self.blocks.first().copied();
+        self.blocks
+            .retain(|b| Some(*b) == first || self.lines.iter().any(|l| l.block == *b));
+    }
+
     pub fn render(&self, out: &mut String) {
         if let Some(section) = &self.section {
             out.push_str(&format!("section \"{section}\"\n"));

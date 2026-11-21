@@ -163,12 +163,17 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
 
     let mut cx = crate::base::CodegenCx::new(tcx, crate::module::QbeModule::new(cgu_name.as_str()));
     super::predefine_mono_items(tcx, &mut cx.module, &mono_items);
-    for (mono_item, _item_data) in mono_items {
+    for (mono_item, item_data) in mono_items {
         match mono_item {
             MonoItem::Fn(instance) => {
-                crate::base::codegen_fn(&mut cx, instance);
+                let export = format!("{:?}", item_data.linkage) != "Internal";
+                let weak = item_data.visibility == rustc_middle::mono::Visibility::Hidden;
+                crate::base::codegen_fn_with_linkage(&mut cx, instance, Some((export, weak)));
             }
             MonoItem::Static(def_id) => {
+                if item_data.visibility == rustc_middle::mono::Visibility::Hidden {
+                    cx.consts.mark_static_weak(def_id);
+                }
                 crate::constant::codegen_static(&mut cx, def_id);
             }
             MonoItem::GlobalAsm(_item_id) => {
@@ -194,13 +199,20 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
     // growing.
     loop {
         let mut added = false;
-        let mut candidates = cx.consts.referenced_functions(tcx);
-        candidates.extend(cx.pending_drop_glue.borrow_mut().drain(..));
-        for instance in candidates {
-            if matches!(
-                instance.def,
-                ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(_)))
-            ) {
+        let pending: Vec<_> = cx.pending_drop_glue.borrow_mut().drain(..).collect();
+        let data_refs = cx.consts.referenced_functions(tcx);
+        // Missing non-shim items are a rustc mono-item collection issue; they
+        // are left to the collector because forcing optimized_mir can ICE.
+        for instance in pending.into_iter().chain(data_refs) {
+            let codegen_missing = match instance.def {
+                ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)) => false,
+                ty::InstanceKind::Shim(_) => true,
+                ty::InstanceKind::Item(def_id) => {
+                    tcx.def_kind(def_id) == rustc_hir::def::DefKind::Closure
+                }
+                _ => false,
+            };
+            if codegen_missing {
                 let symbol = tcx.symbol_name(instance).name.to_string();
                 if !cx.module.contains_function(&symbol) {
                     crate::base::codegen_fn(&mut cx, instance);
