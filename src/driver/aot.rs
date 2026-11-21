@@ -63,6 +63,12 @@ fn emit_module(
         eprintln!("===== QBE IL for {name} =====\n{il}");
     }
     if let Some(path) = std::env::var_os("QBE_MBT_SAVE_IL") {
+        let path = std::path::PathBuf::from(path);
+        let path = if path.is_dir() {
+            path.join(format!("{name}.il"))
+        } else {
+            path
+        };
         let _ = std::fs::write(&path, &il);
     }
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
@@ -160,12 +166,45 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
         }
     }
 
+    crate::base::codegen_entry_wrapper(tcx, &mut cx, &cgu);
+
     cx.consts.finalize(tcx);
     for line in cx.consts.take_data() {
         cx.module.add_data(&line);
     }
     for symbol in cx.consts.take_weak_statics() {
         cx.module.mark_weak(&symbol);
+    }
+
+    // Vtable constants reference drop glue shims that are not always in the
+    // mono-item list. Emit any missing local drop glue until the data set stops
+    // growing.
+    loop {
+        let mut added = false;
+        let mut candidates = cx.consts.referenced_functions(tcx);
+        candidates.extend(cx.pending_drop_glue.borrow_mut().drain(..));
+        for instance in candidates {
+            if matches!(
+                instance.def,
+                ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(_)))
+            ) {
+                let symbol = tcx.symbol_name(instance).name.to_string();
+                if !cx.module.contains_function(&symbol) {
+                    crate::base::codegen_fn(&mut cx, instance);
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+        cx.consts.finalize(tcx);
+        for line in cx.consts.take_data() {
+            cx.module.add_data(&line);
+        }
+        for symbol in cx.consts.take_weak_statics() {
+            cx.module.mark_weak(&symbol);
+        }
     }
 
     AotModule {

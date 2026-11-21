@@ -73,8 +73,14 @@ Still missing or partial:
   object writer lacks Mach-O TLS sections, modules containing TLS go through
   QBE's assembly emitter plus the system assembler (cc -c). Non-TLS modules
   still use the direct object writer.
-- Intrinsics not yet lowered: catch_unwind (panic=abort), portable-simd
-  intrinsics (simd_bitmask is the current std blocker), float classification,
+- portable-simd: bitmask, splat, extract/insert, element-wise arithmetic and
+  comparisons, select, shuffle, reductions and casts are scalarized over the
+  memory representation. Float SIMD comparisons and some shape changes are
+  missing.
+- stdarch/NEON wrappers are emitted as trapping stubs because QBE cannot
+  express their LLVM vector intrinsics; ordinary std code does not call them.
+  Unsupported LLVM intrinsics elsewhere also become trapping stubs.
+- Intrinsics not yet lowered: catch_unwind (panic=abort), float classification,
   and saturating_mul.
 - Panic messages: Assert failures branch to hlt instead of calling
   panic_bounds_check / panic_const / panic. Unwinding is unsupported
@@ -122,8 +128,19 @@ Still missing or partial:
 ## Standard library / sysroot
 
 - No installable self-hosted sysroot yet. docs/m3-progress.md records the
-  current state: core and alloc build with -Zbuild-std=core,alloc; std builds
-  up to the portable-simd intrinsics (simd_bitmask) with panic=immediate-abort.
+  current state: core, alloc and std build with -Zbuild-std under
+  panic=immediate-abort. A hello-world binary still fails to link because a
+  few generic functions referenced only from vtables/data (and by LLVM-built
+  shared-generic dependencies) are not instantiated yet; the main wrapper
+  itself is emitted.
+- The backend has a main entry wrapper (main calling the Start lang item), so
+  bin crates produce a _main symbol once the remaining generics link.
+- Weak/linkonce definitions and #[link_section] use the assembly path (the
+  object writer has no weak/section support): .weak_definition plus unquoted
+  Mach-O section names. Explicit #[linkage] is handled; implicit generic
+  sharing across crates is still incomplete.
+- qbe.mbt's data alignment limit is extended to 2^15 for Rust statics
+  (upstream caps at CHAR_MAX); the assembly/object writers emit the alignment.
 - Build scripts, proc macros and compiler_builtins are compiled by LLVM
   (QBE_MBT_SKIP_HOST_TOOLS=1). With QBE_MBT_SKIP_DEPS=1, third-party sysroot
   dependencies (libc, memchr, hashbrown, std_detect, object, gimli,

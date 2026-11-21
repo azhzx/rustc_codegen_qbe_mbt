@@ -83,12 +83,20 @@ fn main() -> ExitCode {
             is_host_tool = true;
         }
     }
+    let mut dep_skip = false;
     if is_dep && env::var_os("QBE_MBT_SKIP_DEPS").is_some() {
         // FIXME(qbe-mbt): third-party sysroot dependencies (libc, memchr, ...)
         // are currently built by LLVM because they use SIMD / inline assembly
         // or trigger rustc bugs under this backend. std itself still uses the
         // QBE backend. See docs/m3-progress.md.
         is_host_tool = true;
+        dep_skip = true;
+    }
+    if dep_skip {
+        // LLVM-built dependencies must instantiate their own shared generics;
+        // otherwise they leave drop glue for std to define, and the QBE std
+        // build does not necessarily collect those shims.
+        args.push(OsString::from("-Zshare-generics=off"));
     }
     if !(is_host_tool && env::var_os("QBE_MBT_SKIP_HOST_TOOLS").is_some()) {
         args.push(OsString::from(format!(

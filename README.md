@@ -21,8 +21,8 @@ Only aarch64-apple-darwin is supported today.
 | M2 | Aggregates by value, arrays, blits, indirect arguments, sret convention | done |
 | M2 | Statics/data/vtables, drops, checked arithmetic, enums, ScalarPair values (&str/slices/tuples), unsizing | done |
 | M2 | Panic messages/unwinding, i128/u128, SIMD, atomics, TLS | i128 done; panic/SIMD/atomics/TLS partial |
-| M3 | Self-hosted sysroot (build-std), core/alloc/std | core+alloc build; std blocked at SIMD intrinsics; see docs/m3-progress.md |
-| M4 | Weak/linkonce linkage, TLS, atomics, extern C aggregates (QBE :type), inline asm | todo |
+| M3 | Self-hosted sysroot (build-std), core/alloc/std | core+alloc+std build; hello link blocked by shared-generic instantiations; see docs/m3-progress.md |
+| M4 | Weak/linkonce linkage, TLS, atomics, extern C aggregates (QBE :type), inline asm | TLS/atomics/weak/link_section/entry shim done; aggregates/inline asm/8-16-bit atomics todo |
 | M5 | Full build_system, CI matrix, docs, optional JIT | partial (y.sh, wrappers, CI, docs) |
 
 What works end to end today: no_std staticlibs compiled by this backend and

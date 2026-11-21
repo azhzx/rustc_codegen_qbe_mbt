@@ -107,3 +107,24 @@ Starting from M1/M2, core and alloc forced:
 
 The previous blocker recorded here was i128 lowering. It is now implemented
 and covered by tests/run-pass/09_i128.rs; core and alloc compile.
+
+## M4 progress (this round)
+
+- Real TLS: QBE thread data/references plus Mach-O assembly emission and the
+  system assembler for TLS-containing modules. Verified with a pthread test
+  (tests/run-pass/10_tls.rs).
+- Atomics: 32/64-bit and pointer load/store/xchg/cmpxchg/RMW use OSAtomic CAS
+  loops and OSMemoryBarrier; tested with four pthreads incrementing a u64
+  (tests/run-pass/11_atomics.rs). 8/16-bit and i128 are still plain.
+- Weak/linkonce linkage and #[link_section]: assembly path plus
+  .weak_definition; tests/run-pass/12_weak.rs and 13_section.rs.
+- Main entry wrapper: emits C main -> Start lang item -> user main, passing
+  argc, argv and sigpipe.
+- portable-simd scalarization: bitmask/splat/extract/insert, arithmetic,
+  comparisons, select, shuffle, reductions, casts, and a simd_cast lane-count
+  change bitcast.
+- stdarch/NEON and unsupported LLVM vector intrinsics are trapping stubs.
+- qbe.mbt: data alignment limit extended to 2^15 (qbe.mbt commit 7fb936c).
+- All 13 run-pass tests pass. A hello-world with self-hosted std gets through
+  codegen and object emission but still has undefined generic instantiations
+  at link time; see docs/limitations.md.

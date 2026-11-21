@@ -197,6 +197,36 @@ impl ConstantCx {
         std::mem::take(&mut self.weak_statics)
     }
 
+    /// Function instances referenced by emitted data (vtables and statics).
+    /// The collector does not always add vtable drop glue to the mono item
+    /// list, so the driver codegens any local drop-glue shims found here.
+    pub(crate) fn referenced_functions<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Vec<Instance<'tcx>> {
+        let mut out = Vec::new();
+        let mut scan = |alloc: &rustc_middle::mir::interpret::Allocation| {
+            for prov in alloc.provenance().ptrs().iter() {
+                let alloc_id = prov.1.alloc_id();
+                if let GlobalAlloc::Function { instance, .. } = tcx.global_alloc(alloc_id) {
+                    out.push(instance);
+                }
+            }
+        };
+        for item in &self.defined {
+            match item {
+                TodoItem::Alloc(alloc_id) => {
+                    if let GlobalAlloc::Memory(alloc) = tcx.global_alloc(*alloc_id) {
+                        scan(alloc.inner());
+                    }
+                }
+                TodoItem::Static(def_id) => {
+                    if let Ok(alloc) = tcx.eval_static_initializer(*def_id) {
+                        scan(alloc.inner());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn render_alloc(
         &mut self,
         tcx: TyCtxt<'_>,
@@ -277,7 +307,7 @@ impl ConstantCx {
         }
         out.push_str("data ");
         out.push_str(&dollar(symbol));
-        out.push_str(&format!(" = align {} {{ ", alloc.align.bytes()));
+        out.push_str(&format!(" = align {} {{ ", alloc.align.bytes().max(1)));
         out.push_str(&items.join(", "));
         out.push_str(" }\n");
         out

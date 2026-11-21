@@ -38,6 +38,9 @@ pub struct CodegenCx<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub module: QbeModule,
     pub consts: crate::constant::ConstantCx,
+    /// Drop-glue instances referenced from function bodies but not in the
+    /// mono-item list (resolved after the CGU body loop).
+    pub pending_drop_glue: std::rc::Rc<std::cell::RefCell<Vec<Instance<'tcx>>>>,
 }
 
 impl<'tcx> CodegenCx<'tcx> {
@@ -46,6 +49,7 @@ impl<'tcx> CodegenCx<'tcx> {
             tcx,
             module,
             consts: crate::constant::ConstantCx::new(),
+            pending_drop_glue: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         }
     }
 
@@ -62,6 +66,7 @@ pub struct FunctionCx<'a, 'tcx> {
     pub fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
     pub f: &'a mut QbeFunction,
     pub consts: &'a mut crate::constant::ConstantCx,
+    pub pending_drop_glue: std::rc::Rc<std::cell::RefCell<Vec<Instance<'tcx>>>>,
     pub local_offsets: Vec<u64>,
     pub local_types: Vec<Ty<'tcx>>,
     pub frame: QbeValue,
@@ -613,6 +618,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
         f: &'a mut QbeFunction,
         consts: &'a mut crate::constant::ConstantCx,
+        pending_drop_glue: std::rc::Rc<std::cell::RefCell<Vec<Instance<'tcx>>>>,
         sret: bool,
         return_type: Option<QbeType>,
     ) -> Self {
@@ -640,6 +646,29 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         let blocks: Vec<QbeBlock> = (0..mir.basic_blocks.len()).map(|_| f.new_block()).collect();
         f.switch_to_block(blocks[0]);
         let frame = f.emit_alloc(total, max_align.max(8));
+        // QBE rejects loads from never-stored slots. MIR permits uninitialized
+        // locals (notably MaybeUninit), so zero the frame before the MIR body
+        // runs; initializing memory is always sound.
+        let mut zero_off = 0;
+        while zero_off + 8 <= total {
+            let addr = f.emit_bin(
+                "add",
+                QbeType::Ptr,
+                frame.clone(),
+                QbeValue::Int(zero_off as i64),
+            );
+            f.emit_void("storel", QbeValue::Int(0), addr);
+            zero_off += 8;
+        }
+        if zero_off < total {
+            let addr = f.emit_bin(
+                "add",
+                QbeType::Ptr,
+                frame.clone(),
+                QbeValue::Int(zero_off as i64),
+            );
+            f.emit_void("storeb", QbeValue::Int(0), addr);
+        }
 
         let mut fx = FunctionCx {
             tcx,
@@ -648,6 +677,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             fn_abi,
             f,
             consts,
+            pending_drop_glue,
             local_offsets,
             local_types,
             frame,
@@ -2345,9 +2375,11 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                                 let size = self.layout_of(src_ty).size.bytes();
                                 self.copy_place(addr, src_addr, size);
                             }
-                            _ => self.fatal(
-                                "qbe-mbt: array repeat of a constant aggregate is not implemented yet (M3)",
-                            ),
+                            Operand::Constant(_) => {
+                                let src = self.const_operand_addr(op);
+                                self.copy_place(addr, src, stride);
+                            }
+                            _ => self.fatal("qbe-mbt: array repeat of an unsupported operand"),
                         }
                     }
                 }
@@ -3586,9 +3618,16 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             } => {
                 let ty = self.place_ty(*place);
                 let drop_instance = ty::Instance::resolve_drop_glue(self.tcx, ty);
-                if let ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)) = drop_instance.def {
+                let needs_drop = ty.needs_drop(self.tcx, ty::TypingEnv::fully_monomorphized());
+                if !needs_drop
+                    || matches!(
+                        drop_instance.def,
+                        ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None))
+                    )
+                {
                     // A type without drop glue needs no code.
                 } else {
+                    self.pending_drop_glue.borrow_mut().push(drop_instance);
                     let fn_abi = common::fn_abi_of_instance(self.tcx, drop_instance);
                     let name = self.tcx.symbol_name(drop_instance).name.to_string();
                     let (addr, _ty, meta) = self.place_parts(*place);
@@ -4036,6 +4075,90 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         (out, success)
     }
 
+    fn simd_info(&mut self, ty: Ty<'tcx>) -> Option<(QbeType, u64, u64, bool)> {
+        let layout = self.layout_of(ty);
+        match layout.backend_repr {
+            rustc_abi::BackendRepr::SimdVector { element, count } => {
+                let qbe_ty = common::scalar_to_qbe_type(self.tcx, element);
+                let size = qbe_ty.size().unwrap_or(8);
+                let signed = match element.primitive() {
+                    rustc_abi::Primitive::Int(_, signed) => signed,
+                    rustc_abi::Primitive::Float(_) => true,
+                    rustc_abi::Primitive::Pointer(_) => false,
+                };
+                Some((qbe_ty, size, count.as_u64(), signed))
+            }
+            _ => None,
+        }
+    }
+
+    fn const_operand_addr(&mut self, op: &Operand<'tcx>) -> QbeValue {
+        match op {
+            Operand::Copy(place) | Operand::Move(place) => self.place_addr(*place).0,
+            Operand::Constant(c) => {
+                let ty = self.operand_ty(op);
+                let layout = self.layout_of(ty);
+                let typing_env = ty::TypingEnv::fully_monomorphized();
+                let konst = self.monomorphize(c.const_);
+                let cv = konst
+                    .eval(self.tcx, typing_env, c.span)
+                    .unwrap_or_else(|err| {
+                        self.tcx.sess.dcx().span_fatal(
+                            c.span,
+                            format!("qbe-mbt: constant evaluation failed: {err:?}"),
+                        )
+                    });
+                match cv {
+                    ConstValue::Indirect { alloc_id, offset } => {
+                        let base = QbeValue::Global(self.consts.add_alloc(alloc_id));
+                        if offset.bytes() == 0 {
+                            base
+                        } else {
+                            self.f.emit_bin(
+                                "add",
+                                QbeType::Ptr,
+                                base,
+                                QbeValue::Int(offset.bytes() as i64),
+                            )
+                        }
+                    }
+                    _ => {
+                        let tmp = self
+                            .f
+                            .emit_alloc(layout.size.bytes().max(1), layout.align.bytes().max(1));
+                        if let Some((a, b, off)) = common::layout_scalar_pair(layout) {
+                            let a_ty = common::scalar_to_qbe_type(self.tcx, a);
+                            let b_ty = common::scalar_to_qbe_type(self.tcx, b);
+                            let (va, vb) = self.operand_pair(op, a_ty, b_ty, off);
+                            self.store_typed(tmp.clone(), a_ty, va);
+                            let addr_b = self.add_off(tmp.clone(), off.bytes());
+                            self.store_typed(addr_b, b_ty, vb);
+                        } else if common::layout_scalar(layout).is_some() {
+                            let v = self.const_value(cv, ty);
+                            self.store_typed(tmp.clone(), self.qbe_type_of(ty), v);
+                        } else {
+                            self.fatal("qbe-mbt: unsupported SIMD constant form");
+                        }
+                        tmp
+                    }
+                }
+            }
+            _ => self.fatal("qbe-mbt: SIMD operand is RuntimeChecks"),
+        }
+    }
+
+    fn simd_load_lane(&mut self, addr: QbeValue, elem: QbeType, i: u64) -> QbeValue {
+        let size = elem.size().unwrap_or(8);
+        let lane_addr = self.add_off(addr, i * size);
+        self.f.emit_un(self.load_op(elem, true), elem, lane_addr)
+    }
+
+    fn simd_store_lane(&mut self, addr: QbeValue, elem: QbeType, i: u64, value: QbeValue) {
+        let size = elem.size().unwrap_or(8);
+        let lane_addr = self.add_off(addr, i * size);
+        self.store_typed(lane_addr, elem, value);
+    }
+
     fn codegen_intrinsic(
         &mut self,
         name: &str,
@@ -4279,11 +4402,20 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 write(self, res.unwrap_or(QbeValue::Int(0)));
             }
             n if n.starts_with("atomic_") => {
-                // FIXME(qbe-mbt): QBE has no atomic instructions. These are
-                // plain load/store/RMW sequences, so multi-threaded atomicity
-                // and ordering are not guaranteed yet (M4). They are correct
-                // for single-threaded programs.
-
+                if n == "atomic_fence" || n == "atomic_singlethreadfence" {
+                    self.atomic_barrier();
+                    match target {
+                        Some(t) => {
+                            let b = self.blocks[t.index()];
+                            self.f.jmp(b);
+                        }
+                        None => self.f.emit_void0("hlt"),
+                    }
+                    return;
+                }
+                // FIXME(qbe-mbt): QBE has no atomic instructions. 8/16-bit and
+                // i128 operations use plain load/store/RMW sequences, so their
+                // multi-threaded atomicity and ordering are not guaranteed yet.
                 let ptr_ty = self.operand_ty(&args[0]);
                 let pointee = match ptr_ty.kind() {
                     ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
@@ -4670,6 +4802,18 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 };
                 write(self, v);
             }
+            "ptr_mask" => {
+                let ptr = self.operand_scalar(&args[0]);
+                let mask = self.operand_scalar(&args[1]);
+                let mask = cast::canon_to_l(
+                    self.f,
+                    mask,
+                    self.qbe_type_of(self.operand_ty(&args[1])),
+                    false,
+                );
+                let v = self.f.emit_bin("and", QbeType::Ptr, ptr, mask);
+                write(self, v);
+            }
             "arith_offset" => {
                 let ptr_ty = self.operand_ty(&args[0]);
                 let pointee = match ptr_ty.kind() {
@@ -4768,6 +4912,365 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 self.store_i128(addr0, low_lo, low_hi);
                 let addr1 = self.add_off(dest_addr, off1);
                 self.store_i128(addr1, high_lo, high_hi);
+            }
+            "simd_reduce_all" | "simd_reduce_any" => {
+                let (elem, _size, count, _signed) = self
+                    .simd_info(self.operand_ty(&args[0]))
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: SIMD reduce on non-SIMD"));
+                let addr = self.const_operand_addr(&args[0]);
+                let is_all = name == "simd_reduce_all";
+                let mut acc = if is_all {
+                    QbeValue::Int(1)
+                } else {
+                    QbeValue::Int(0)
+                };
+                for i in 0..count {
+                    let lane = self.simd_load_lane(addr.clone(), elem, i);
+                    let nz = self
+                        .f
+                        .emit_bin("cnew", QbeType::I32, lane, QbeValue::Int(0));
+                    acc = self
+                        .f
+                        .emit_bin(if is_all { "and" } else { "or" }, QbeType::I32, acc, nz);
+                }
+                write(self, acc);
+            }
+            n if n.starts_with("simd_reduce_add")
+                || n.starts_with("simd_reduce_mul")
+                || n.starts_with("simd_reduce_and")
+                || n.starts_with("simd_reduce_or")
+                || n.starts_with("simd_reduce_xor")
+                || n.starts_with("simd_reduce_min")
+                || n.starts_with("simd_reduce_max") =>
+            {
+                let vec_ty = self.operand_ty(&args[0]);
+                let (elem, _size, count, signed) = self
+                    .simd_info(vec_ty)
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: SIMD reduce on non-SIMD"));
+                let addr = self.const_operand_addr(&args[0]);
+                let mut acc = self.simd_load_lane(addr.clone(), elem, 0);
+                for i in 1..count {
+                    let lane = self.simd_load_lane(addr.clone(), elem, i);
+                    acc = if n.contains("min") || n.contains("max") {
+                        let wide = elem == QbeType::I64;
+                        let is_max = n.contains("max");
+                        let cmp = match (signed, is_max, wide) {
+                            (true, true, true) => "csgtl",
+                            (true, false, true) => "csltl",
+                            (false, true, true) => "cugtl",
+                            (false, false, true) => "cultl",
+                            (true, true, false) => "csgtw",
+                            (true, false, false) => "csltw",
+                            (false, true, false) => "cugtw",
+                            (false, false, false) => "cultw",
+                        };
+                        let cond = self
+                            .f
+                            .emit_bin(cmp, QbeType::I32, acc.clone(), lane.clone());
+                        self.qbe_select(cond, acc, lane, elem)
+                    } else {
+                        let op = if n.contains("add") {
+                            "add"
+                        } else if n.contains("mul") {
+                            "mul"
+                        } else if n.contains("and") {
+                            "and"
+                        } else if n.contains("or") {
+                            "or"
+                        } else {
+                            "xor"
+                        };
+                        self.f.emit_bin(op, elem, acc, lane)
+                    };
+                }
+                write(self, acc);
+            }
+            "simd_shuffle" => {
+                let (elem, size, count_a, _signed) = self
+                    .simd_info(self.operand_ty(&args[0]))
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: simd_shuffle on non-SIMD"));
+                let dest_ty = self.place_ty(destination);
+                let (_relem, _rsize, count, _rsigned) = self
+                    .simd_info(dest_ty)
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: simd_shuffle result is not SIMD"));
+                let a_addr = self.const_operand_addr(&args[0]);
+                let b_addr = self.const_operand_addr(&args[1]);
+                let idx_addr = self.const_operand_addr(&args[2]);
+                let dst = self.place_addr(destination).0;
+                for j in 0..count {
+                    let idx_lane = self.add_off(idx_addr.clone(), j * 4);
+                    let idx = self.load_typed(idx_lane, QbeType::I32);
+                    let idx = cast::canon_to_l(self.f, idx, QbeType::I32, false);
+                    let idx_w = cast::truncate_int(self.f, idx.clone(), QbeType::I64, QbeType::I32);
+                    let cond = self.f.emit_bin(
+                        "cultw",
+                        QbeType::I32,
+                        idx_w,
+                        QbeValue::Int(count_a as i64),
+                    );
+                    let off_a = self.f.emit_bin(
+                        "mul",
+                        QbeType::I64,
+                        idx.clone(),
+                        QbeValue::Int(size as i64),
+                    );
+                    let addr_a = self.f.emit_bin("add", QbeType::Ptr, a_addr.clone(), off_a);
+                    let idx_b =
+                        self.f
+                            .emit_bin("sub", QbeType::I64, idx, QbeValue::Int(count_a as i64));
+                    let off_b =
+                        self.f
+                            .emit_bin("mul", QbeType::I64, idx_b, QbeValue::Int(size as i64));
+                    let addr_b = self.f.emit_bin("add", QbeType::Ptr, b_addr.clone(), off_b);
+                    let addr = self.qbe_select(cond, addr_a, addr_b, QbeType::Ptr);
+                    let v = self.f.emit_un(self.load_op(elem, true), elem, addr);
+                    self.simd_store_lane(dst.clone(), elem, j, v);
+                }
+            }
+            "simd_cast" | "simd_as" => {
+                let (se, ss, sc, ssig) = self
+                    .simd_info(self.operand_ty(&args[0]))
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: simd_cast from non-SIMD"));
+                let dest_ty = self.place_ty(destination);
+                let (de, ds, dc, dsig) = self
+                    .simd_info(dest_ty)
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: simd_cast to non-SIMD"));
+                let src = self.const_operand_addr(&args[0]);
+                let dst = self.place_addr(destination).0;
+                if sc == dc {
+                    for i in 0..dc {
+                        let v = self.simd_load_lane(src.clone(), se, i);
+                        let v = if se.is_float() && de.is_float() {
+                            cast::float_to_float(self.f, v, se, de)
+                        } else if se.is_float() {
+                            cast::float_to_int(self.f, v, se, de, dsig)
+                        } else if de.is_float() {
+                            cast::int_to_float(self.f, v, se, de, ssig)
+                        } else {
+                            cast::int_to_int(self.f, v, se, de, ssig)
+                        };
+                        self.simd_store_lane(dst.clone(), de, i, v);
+                    }
+                } else if ss * sc == ds * dc {
+                    // Lane-count change with the same total size is a bitcast.
+                    self.copy_place(dst, src, ss * sc);
+                } else {
+                    self.fatal("qbe-mbt: simd_cast with different total sizes");
+                }
+            }
+            "simd_bitmask" => {
+                let ty = self.operand_ty(&args[0]);
+                let (elem, _size, count, _signed) = self
+                    .simd_info(ty)
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: simd_bitmask on non-SIMD"));
+                if count > 64 || elem.is_float() {
+                    self.fatal("qbe-mbt: unsupported simd_bitmask shape");
+                }
+                let addr = self.const_operand_addr(&args[0]);
+                let mut bits = QbeValue::Int(0);
+                for i in 0..count {
+                    let lane = self.simd_load_lane(addr.clone(), elem, i);
+                    let neg = self
+                        .f
+                        .emit_bin("csltw", QbeType::I32, lane, QbeValue::Int(0));
+                    let bit = self.bool_l(neg);
+                    let shifted =
+                        self.f
+                            .emit_bin("shl", QbeType::I64, bit, QbeValue::Int(i as i64));
+                    bits = self.f.emit_bin("or", QbeType::I64, bits, shifted);
+                }
+                let dest_ty = self.place_ty(destination);
+                let dest_qbe = self.qbe_type_of(dest_ty);
+                let value = cast::int_to_int(self.f, bits, QbeType::I64, dest_qbe, false);
+                write(self, value);
+            }
+            "simd_splat" => {
+                let dest_ty = self.place_ty(destination);
+                let (elem, _size, count, _signed) = self
+                    .simd_info(dest_ty)
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: simd_splat to non-SIMD"));
+                let value = self.operand_scalar(&args[0]);
+                let dst = self.place_addr(destination).0;
+                for i in 0..count {
+                    self.simd_store_lane(dst.clone(), elem, i, value.clone());
+                }
+            }
+            "simd_extract" => {
+                let vec_ty = self.operand_ty(&args[0]);
+                let (elem, size, _count, _signed) = self
+                    .simd_info(vec_ty)
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: simd_extract on non-SIMD"));
+                let addr = self.const_operand_addr(&args[0]);
+                let idx = self.operand_scalar(&args[1]);
+                let idx = cast::canon_to_l(
+                    self.f,
+                    idx,
+                    self.qbe_type_of(self.operand_ty(&args[1])),
+                    false,
+                );
+                let off = self
+                    .f
+                    .emit_bin("mul", QbeType::I64, idx, QbeValue::Int(size as i64));
+                let lane_addr = self.f.emit_bin("add", QbeType::Ptr, addr, off);
+                let value = self.f.emit_un(self.load_op(elem, true), elem, lane_addr);
+                let dest_ty = self.place_ty(destination);
+                let value = cast::int_to_int(self.f, value, elem, self.qbe_type_of(dest_ty), false);
+                write(self, value);
+            }
+            "simd_insert" => {
+                let (elem, size, _count, _signed) = self
+                    .simd_info(self.operand_ty(&args[0]))
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: simd_insert on non-SIMD"));
+                let src = self.const_operand_addr(&args[0]);
+                let dst = self.place_addr(destination).0;
+                let vec_size = self.layout_of(self.operand_ty(&args[0])).size.bytes();
+                self.copy_place(dst.clone(), src, vec_size);
+                let idx = self.operand_scalar(&args[1]);
+                let idx = cast::canon_to_l(
+                    self.f,
+                    idx,
+                    self.qbe_type_of(self.operand_ty(&args[1])),
+                    false,
+                );
+                let off = self
+                    .f
+                    .emit_bin("mul", QbeType::I64, idx, QbeValue::Int(size as i64));
+                let lane_addr = self.f.emit_bin("add", QbeType::Ptr, dst, off);
+                let value = self.operand_scalar(&args[2]);
+                self.store_typed(lane_addr, elem, value);
+            }
+            n if n.starts_with("simd_add")
+                || n.starts_with("simd_sub")
+                || n.starts_with("simd_mul")
+                || n.starts_with("simd_div")
+                || n.starts_with("simd_rem")
+                || n.starts_with("simd_and")
+                || n.starts_with("simd_or")
+                || n.starts_with("simd_xor")
+                || n.starts_with("simd_shl")
+                || n.starts_with("simd_shr") =>
+            {
+                let vec_ty = self.operand_ty(&args[0]);
+                let (elem, _size, count, _signed) = self
+                    .simd_info(vec_ty)
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: SIMD binop on non-SIMD"));
+                let a_addr = self.const_operand_addr(&args[0]);
+                let b_addr = self.const_operand_addr(&args[1]);
+                let dst = self.place_addr(destination).0;
+                let op = match n.trim_start_matches("simd_") {
+                    "add" => "add",
+                    "sub" => "sub",
+                    "mul" => "mul",
+                    "div" => "div",
+                    "rem" => "rem",
+                    "and" => "and",
+                    "or" => "or",
+                    "xor" => "xor",
+                    "shl" => "shl",
+                    "shr" => "shr",
+                    other => self.fatal(format!("qbe-mbt: unsupported SIMD op {other}")),
+                };
+                for i in 0..count {
+                    let a = self.simd_load_lane(a_addr.clone(), elem, i);
+                    let b = self.simd_load_lane(b_addr.clone(), elem, i);
+                    let v = self.f.emit_bin(op, elem, a, b);
+                    self.simd_store_lane(dst.clone(), elem, i, v);
+                }
+            }
+            n if n.starts_with("simd_eq")
+                || n.starts_with("simd_ne")
+                || n.starts_with("simd_lt")
+                || n.starts_with("simd_le")
+                || n.starts_with("simd_gt")
+                || n.starts_with("simd_ge") =>
+            {
+                let vec_ty = self.operand_ty(&args[0]);
+                let (elem, _size, count, signed) = self
+                    .simd_info(vec_ty)
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: SIMD compare on non-SIMD"));
+                if elem.is_float() {
+                    self.fatal("qbe-mbt: float SIMD comparisons are not implemented yet (M4)");
+                }
+                let wide = elem == QbeType::I64;
+                let a_addr = self.const_operand_addr(&args[0]);
+                let b_addr = self.const_operand_addr(&args[1]);
+                let dst = self.place_addr(destination).0;
+                let (eq, ne, lt, le, gt, ge) = match (wide, signed) {
+                    (true, true) => ("ceql", "cnel", "csltl", "cslel", "csgtl", "csgel"),
+                    (true, false) => ("ceql", "cnel", "cultl", "culel", "cugtl", "cugel"),
+                    (false, true) => ("ceqw", "cnew", "csltw", "cslew", "csgtw", "csgew"),
+                    (false, false) => ("ceqw", "cnew", "cultw", "culew", "cugtw", "cugew"),
+                };
+                let op = match n.trim_start_matches("simd_") {
+                    "eq" => eq,
+                    "ne" => ne,
+                    "lt" => lt,
+                    "le" => le,
+                    "gt" => gt,
+                    "ge" => ge,
+                    other => self.fatal(format!("qbe-mbt: unsupported SIMD compare {other}")),
+                };
+                for i in 0..count {
+                    let a = self.simd_load_lane(a_addr.clone(), elem, i);
+                    let b = self.simd_load_lane(b_addr.clone(), elem, i);
+                    let c = self.f.emit_bin(op, QbeType::I32, a, b);
+                    let v = self.bool_l(c);
+                    self.simd_store_lane(dst.clone(), elem, i, v);
+                }
+            }
+            "simd_select" => {
+                let vec_ty = self.operand_ty(&args[1]);
+                let (elem, _size, count, _signed) = self
+                    .simd_info(vec_ty)
+                    .unwrap_or_else(|| self.fatal("qbe-mbt: simd_select on non-SIMD"));
+                let mask_addr = self.const_operand_addr(&args[0]);
+                let a_addr = self.const_operand_addr(&args[1]);
+                let b_addr = self.const_operand_addr(&args[2]);
+                let dst = self.place_addr(destination).0;
+                for i in 0..count {
+                    let m = self.simd_load_lane(mask_addr.clone(), elem, i);
+                    let cond = self.f.emit_bin("cnew", QbeType::I32, m, QbeValue::Int(0));
+                    let a = self.simd_load_lane(a_addr.clone(), elem, i);
+                    let b = self.simd_load_lane(b_addr.clone(), elem, i);
+                    let v = self.qbe_select(cond, a, b, elem);
+                    self.simd_store_lane(dst.clone(), elem, i, v);
+                }
+            }
+            "raw_eq" => {
+                let ptr_ty = self.operand_ty(&args[0]);
+                let pointee = match ptr_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: raw_eq on {other:?}")),
+                };
+                let size = self.layout_of(pointee).size.bytes();
+                if size == 0 {
+                    write(self, QbeValue::Int(1));
+                } else {
+                    let a = self.operand_scalar(&args[0]);
+                    let b = self.operand_scalar(&args[1]);
+                    let r = self
+                        .f
+                        .emit_call(
+                            "memcmp",
+                            Some(QbeType::I32),
+                            &[
+                                (QbeType::Ptr, a),
+                                (QbeType::Ptr, b),
+                                (QbeType::I64, QbeValue::Int(size as i64)),
+                            ],
+                        )
+                        .unwrap();
+                    let eq = self.f.emit_bin("ceqw", QbeType::I32, r, QbeValue::Int(0));
+                    write(self, eq);
+                }
+            }
+            "type_id_eq" => {
+                let a_addr = self.operand_i128(&args[0]);
+                let b_addr = self.operand_i128(&args[1]);
+                let (a_lo, a_hi) = self.load_i128(a_addr);
+                let (b_lo, b_hi) = self.load_i128(b_addr);
+                let eq = self.i128_cmp_flag(mir::BinOp::Eq, a_lo, a_hi, b_lo, b_hi, false);
+                write(self, eq);
             }
             "saturating_add" | "saturating_sub" => {
                 let ty = self.operand_ty(&args[0]);
@@ -5179,16 +5682,22 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             Operand::Copy(place) | Operand::Move(place) => *place,
             _ => self.fatal("qbe-mbt: virtual call receiver is not a place"),
         };
-        let (recv_addr, recv_ty) = self.place_addr(recv_place);
+        let (recv_addr, recv_ty, recv_meta) = self.place_parts(recv_place);
         let recv_layout = self.layout_of(recv_ty);
-        let (data, vtable) = if common::layout_scalar_pair(recv_layout).is_some() {
+        let (data, vtable) = if let Some(meta) = recv_meta {
+            // The receiver place is already an unsized value (for example a
+            // dereferenced boxed dyn value); place_parts recovered the
+            // data and metadata.
+            (recv_addr, meta)
+        } else if common::layout_scalar_pair(recv_layout).is_some() {
             let data = self.load_typed(recv_addr.clone(), QbeType::Ptr);
             let meta_addr = self.add_off(recv_addr, 8);
             let vtable = self.load_typed(meta_addr, QbeType::Ptr);
             (data, vtable)
         } else {
             self.fatal(format!(
-                "qbe-mbt: virtual call receiver of type {recv_ty} is not a fat pointer (M4)"
+                "qbe-mbt: virtual call receiver of type {recv_ty} is not a fat pointer (M4): {:?}",
+                recv_layout.backend_repr
             ));
         };
         let entry = self.add_off(vtable, idx as u64 * 8);
@@ -5369,6 +5878,61 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         .unwrap_or_else(|| bug!("qbe-mbt: bound FnDef args in monomorphic MIR")),
                     span,
                 );
+                if let ty::InstanceKind::LlvmIntrinsic(def_id) = instance.def {
+                    let name = self.tcx.item_name(def_id).to_string();
+                    match name.as_str() {
+                        // FIXME(qbe-mbt): isb/dsb/dmb are instruction/barrier
+                        // hints; QBE has no inline asm, so they lower to a
+                        // compiler barrier for now (no self-modifying code).
+                        "isb" | "dsb" | "dmb" | "nop" => {}
+                        "trap" | "breakpoint" => {
+                            self.f.emit_void0("hlt");
+                            return;
+                        }
+                        other => {
+                            // FIXME(qbe-mbt): unsupported LLVM vector/NEON
+                            // intrinsic. Emit a trapping definition so the
+                            // crate still links; the call itself is
+                            // unreachable at runtime.
+                            self.f.emit_void0("hlt");
+                            let after = self.f.new_block();
+                            self.f.switch_to_block(after);
+                            let dest_ty = self.place_ty(destination);
+                            let layout = self.layout_of(dest_ty);
+                            if !layout.is_zst() {
+                                let (addr, _) = self.place_addr(destination);
+                                let mut off = 0;
+                                while off + 8 <= layout.size.bytes() {
+                                    let a = self.add_off(addr.clone(), off);
+                                    self.store_typed(a, QbeType::I64, QbeValue::Int(0));
+                                    off += 8;
+                                }
+                                while off < layout.size.bytes() {
+                                    let a = self.add_off(addr.clone(), off);
+                                    self.store_typed(a, QbeType::I8, QbeValue::Int(0));
+                                    off += 1;
+                                }
+                            }
+                            let _ = other;
+                            match target {
+                                Some(t) => {
+                                    let b = self.blocks[t.index()];
+                                    self.f.jmp(b);
+                                }
+                                None => self.f.emit_void0("hlt"),
+                            }
+                            return;
+                        }
+                    }
+                    match target {
+                        Some(t) => {
+                            let b = self.blocks[t.index()];
+                            self.f.jmp(b);
+                        }
+                        None => self.f.emit_void0("hlt"),
+                    }
+                    return;
+                }
                 if let ty::InstanceKind::Intrinsic(def_id) = instance.def {
                     let name = self.tcx.item_name(def_id).to_string();
                     self.codegen_intrinsic(&name, args, destination, target, span);
@@ -5399,6 +5963,25 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 format!("qbe-mbt: unsupported call target type {other:?}"),
             ),
         };
+        if let Some(instance) = instance_opt {
+            self.pending_drop_glue.borrow_mut().push(instance);
+        }
+        if let Some(instance) = instance_opt
+            && matches!(
+                instance.def,
+                ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None))
+            )
+        {
+            // A call to the drop glue of a type without drop glue is a no-op.
+            match target {
+                Some(t) => {
+                    let b = self.blocks[t.index()];
+                    self.f.jmp(b);
+                }
+                None => self.f.emit_void0("hlt"),
+            }
+            return;
+        }
         if let Some(instance) = instance_opt
             && matches!(instance.def, ty::InstanceKind::Virtual(..))
         {
@@ -5722,6 +6305,93 @@ fn align_up(value: u64, align: u64) -> u64 {
 }
 
 /// Codegen one monomorphized function into the module.
+pub fn codegen_entry_wrapper<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cx: &mut CodegenCx<'tcx>,
+    cgu: &rustc_middle::mono::CodegenUnit<'tcx>,
+) {
+    let Some((main_def_id, entry_ty)) = tcx.entry_fn(()) else {
+        return;
+    };
+    let rustc_session::config::EntryFnType::Main { sigpipe } = entry_ty;
+    let main_instance = Instance::mono(tcx, main_def_id);
+    if !main_def_id.is_local() && !cgu.is_primary() {
+        return;
+    }
+    let main_ret_ty = tcx
+        .fn_sig(main_def_id)
+        .skip_binder()
+        .output()
+        .no_bound_vars()
+        .expect("qbe-mbt: late-bound main return type");
+    let main_ret_ty = tcx.normalize_erasing_regions(
+        ty::TypingEnv::fully_monomorphized(),
+        rustc_middle::ty::Unnormalized::new_wip(main_ret_ty),
+    );
+    let start_def_id = tcx
+        .lang_items()
+        .start_fn()
+        .unwrap_or_else(|| tcx.sess.dcx().fatal("qbe-mbt: missing start lang item"));
+    let start_instance = Instance::expect_resolve(
+        tcx,
+        ty::TypingEnv::fully_monomorphized(),
+        start_def_id,
+        tcx.mk_args(&[main_ret_ty.into()]),
+        rustc_span::DUMMY_SP,
+    );
+    let start_abi = crate::common::fn_abi_of_instance(tcx, start_instance);
+    let start_sig = crate::abi::signature(tcx, start_abi);
+    if start_sig.sret || start_sig.params.len() != 4 {
+        tcx.sess
+            .dcx()
+            .fatal("qbe-mbt: unexpected lang_start signature");
+    }
+    let entry_name = tcx.sess.target.options.entry_name.to_string();
+    if cx.module.contains_function(&entry_name) {
+        return;
+    }
+    let id = cx.module.declare_function(
+        &entry_name,
+        vec![
+            ("p0".to_owned(), QbeType::I32),
+            ("p1".to_owned(), QbeType::Ptr),
+        ],
+        Some(QbeType::I32),
+        true,
+    );
+    let f = cx.module.function_mut(id);
+    let b = f.new_block();
+    f.switch_to_block(b);
+    let argc = QbeValue::Param(0);
+    let argv = QbeValue::Param(1);
+    let argc_ty = start_sig.params[1].1;
+    let argv_ty = start_sig.params[2].1;
+    let sigpipe_ty = start_sig.params[3].1;
+    let main_ptr = QbeValue::Global(tcx.symbol_name(main_instance).name.to_string());
+    let args = vec![
+        (start_sig.params[0].1, main_ptr),
+        (
+            argc_ty,
+            cast::int_to_int(f, argc, QbeType::I32, argc_ty, false),
+        ),
+        (
+            argv_ty,
+            cast::int_to_int(f, argv, QbeType::Ptr, argv_ty, false),
+        ),
+        (sigpipe_ty, QbeValue::Int(sigpipe as i64)),
+    ];
+    let ret = f
+        .emit_call(
+            &tcx.symbol_name(start_instance).name.to_string(),
+            start_sig.ret,
+            &args,
+        )
+        .unwrap_or(QbeValue::Int(0));
+    let ret_ty = start_sig.ret.unwrap_or(QbeType::I32);
+    let ret = cast::int_to_int(f, ret, ret_ty, QbeType::I32, true);
+    f.ret(Some(ret));
+}
+
 pub fn codegen_fn<'tcx>(cx: &mut CodegenCx<'tcx>, instance: Instance<'tcx>) {
     let tcx = cx.tcx;
     match instance.def {
@@ -5757,8 +6427,23 @@ pub fn codegen_fn<'tcx>(cx: &mut CodegenCx<'tcx>, instance: Instance<'tcx>) {
     if weak {
         cx.module.mark_weak(&symbol);
     }
+    let pending_drop_glue = cx.pending_drop_glue.clone();
     let f = cx.module.function_mut(fn_id);
     f.set_section(attrs.link_section.map(|s| s.to_string()));
+    // FIXME(qbe-mbt): stdarch's aarch64 NEON wrappers lower to hundreds of
+    // LLVM vector intrinsics that QBE cannot express. Emit a trapping stub
+    // instead of failing the whole crate; ordinary std code does not call
+    // them. Replaced by real SIMD lowering later (M4).
+    let is_arch = tcx.def_path(instance.def_id()).data.iter().any(|seg| {
+        let text = format!("{:?}", seg.data);
+        text.contains("arch") || text.contains("core_arch")
+    });
+    if is_arch {
+        let b = f.new_block();
+        f.switch_to_block(b);
+        f.emit_void0("hlt");
+        return;
+    }
     let mut fx = FunctionCx::new(
         tcx,
         instance,
@@ -5766,6 +6451,7 @@ pub fn codegen_fn<'tcx>(cx: &mut CodegenCx<'tcx>, instance: Instance<'tcx>) {
         fn_abi,
         f,
         &mut cx.consts,
+        pending_drop_glue,
         sig.sret,
         sig.ret,
     );

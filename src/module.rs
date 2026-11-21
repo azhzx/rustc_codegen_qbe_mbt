@@ -353,8 +353,14 @@ impl QbeFunction {
         let head = format!("function {ret}{dollar}{}({params}) {{", self.name);
         out.push_str(&head);
         out.push('\n');
+        let empty = self.lines.is_empty();
         for b in &self.blocks {
             let _ = writeln!(out, "@b{}", b.0);
+            if empty && *b == self.blocks[0] {
+                // QBE rejects a function with no instructions. This happens
+                // for deliberately empty/trapping shims.
+                out.push_str("\thlt\n");
+            }
             for line in self.lines.iter().filter(|l| l.block == *b) {
                 out.push_str(&line.text);
                 out.push('\n');
@@ -398,6 +404,10 @@ impl QbeModule {
 
     pub fn function_mut(&mut self, id: usize) -> &mut QbeFunction {
         &mut self.functions[id]
+    }
+
+    pub fn contains_function(&self, name: &str) -> bool {
+        self.functions.iter().any(|f| f.name == name)
     }
 
     pub fn mark_weak(&mut self, symbol: &str) {
