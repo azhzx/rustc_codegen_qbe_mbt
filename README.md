@@ -23,7 +23,7 @@ Only aarch64-apple-darwin is supported today.
 | M2 | Panic messages/unwinding, i128/u128, SIMD, atomics, TLS | i128 done; panic/SIMD/atomics/TLS partial |
 | M3 | Self-hosted sysroot (build-std), core/alloc/std | core+alloc+std build; hello link blocked by shared-generic instantiations; see docs/m3-progress.md |
 | M4 | Weak/linkonce linkage, TLS, atomics, extern C aggregates (QBE :type), inline asm | TLS/atomics/weak/link_section/entry shim done; aggregates/inline asm/8-16-bit atomics todo |
-| M5 | Full build_system, CI matrix, docs, optional JIT | partial (y.sh, wrappers, CI, docs) |
+| M5 | Full build_system, CI matrix, docs, optional JIT | sysroot/cargo-qbe/emit asm+obj/CI/docs done; no JIT or target matrix |
 
 What works end to end today: no_std staticlibs compiled by this backend and
 linked from C, covering integer/float arithmetic, casts, comparisons, loops,
@@ -40,14 +40,22 @@ plain), SIMD lowering, inline assembly, debug info, LTO and weak linkage. Every 
 path either reports a fatal diagnostic or carries a FIXME comment; see
 docs/limitations.md and docs/m3-progress.md.
 
-## Standard library bring-up (M3, in progress)
+## Standard library bring-up (M3/M5)
 
 src/rustc-qbe.rs can drive -Zbuild-std=core,alloc and -Zbuild-std builds. Set
 QBE_MBT_SKIP_HOST_TOOLS=1 so build scripts, proc macros and compiler_builtins
 are compiled by the real compiler (LLVM) while core/alloc/std use this backend.
 For std bring-up, QBE_MBT_SKIP_DEPS=1 additionally builds third-party sysroot
-dependencies with LLVM. core and alloc now build; std reaches catch_unwind. The
-full commands and the list of fixed blockers are in docs/m3-progress.md.
+dependencies with LLVM.
+
+    ./y.sh sysroot          # builds core/alloc/std and installs dist/sysroot
+    ./y.sh sysroot-test     # compiles tests/sysroot_smoke.rs with plain rustc
+    ./y.sh cargo-smoke      # builds a std-using rlib through dist/cargo-qbe
+
+The installed sysroot works for compiling rlibs with either rustc --sysroot or
+dist/cargo-qbe (which injects the sysroot automatically). Binaries still hit a
+link-time blocker: a few generic functions referenced only from vtables/data
+are not instantiated yet. See docs/m3-progress.md.
 
 ## Requirements
 

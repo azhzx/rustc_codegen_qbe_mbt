@@ -76,6 +76,19 @@ fn emit_module(
         let _ = std::fs::create_dir_all(parent);
     }
 
+    let mut assembly_path = None;
+    if output_filenames.outputs.contains_key(&OutputType::Assembly) {
+        let asm = qbe_mbt_ffi::compile_asm(&il, "m")
+            .map_err(|e| format!("qbe.mbt assembly emission failed:\n{e}\n--- IL ---\n{il}"))?;
+        let path = output_filenames.temp_path_for_cgu(OutputType::Assembly, &name);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&path, asm)
+            .map_err(|err| format!("error writing assembly file {}: {err}", path.display()))?;
+        assembly_path = Some(path);
+    }
+
     // The direct object writer does not implement Mach-O TLS sections yet.
     // Modules that reference thread-local data go through QBE's assembly
     // emitter and the system assembler instead.
@@ -135,7 +148,7 @@ fn emit_module(
         global_asm_object: None,
         dwarf_object: None,
         bytecode: None,
-        assembly: None,
+        assembly: assembly_path,
         llvm_ir: None,
     })
 }

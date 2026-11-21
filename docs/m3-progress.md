@@ -128,3 +128,17 @@ and covered by tests/run-pass/09_i128.rs; core and alloc compile.
 - All 13 run-pass tests pass. A hello-world with self-hosted std gets through
   codegen and object emission but still has undefined generic instantiations
   at link time; see docs/limitations.md.
+
+## M5 progress
+
+- ./y.sh sysroot builds core/alloc/std (and their dependency rlibs/rmeta) with
+  the QBE backend and installs dist/sysroot/lib/rustlib/aarch64-apple-darwin.
+- ./y.sh sysroot-test compiles tests/sysroot_smoke.rs with plain rustc and
+  --sysroot; it exercises std Vec/slice code.
+- dist/cargo-qbe injects the installed sysroot via RUSTFLAGS and builds a
+  std-using rlib (tests/cargo_smoke.sh, ./y.sh cargo-smoke).
+- --emit=asm and --emit=obj are implemented (tests/emit.sh).
+- CI builds the backend, runs the test suite + emit checks, then builds the
+  sysroot and runs both smoke tests.
+- Remaining M5 work: binary linking (same generic-instantiation blocker), a
+  portable build_system Rust crate, target matrix, optional JIT/debuginfo.

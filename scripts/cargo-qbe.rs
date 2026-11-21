@@ -29,6 +29,17 @@ fn main() -> ExitCode {
     let mut cmd = Command::new(env::var_os("CARGO_REAL").unwrap_or_else(|| OsString::from("cargo")));
     cmd.env("RUSTC", &wrapper);
     cmd.env("QBE_REAL_RUSTC", real);
+    // If y.sh sysroot installed one next to this binary, compile against it.
+    if let Some(dir) = exe.parent() {
+        let sysroot = dir.join("sysroot");
+        if sysroot.is_dir() {
+            let mut flags = env::var("RUSTFLAGS").unwrap_or_default();
+            if !flags.contains("--sysroot") {
+                flags.push_str(&format!(" --sysroot={}", sysroot.display()));
+            }
+            cmd.env("RUSTFLAGS", flags);
+        }
+    }
     if let Some(backend) = env::var_os("QBE_MBT_BACKEND") {
         cmd.env("QBE_MBT_BACKEND", backend);
     }

@@ -127,10 +127,11 @@ Still missing or partial:
 
 ## Standard library / sysroot
 
-- No installable self-hosted sysroot yet. docs/m3-progress.md records the
-  current state: core, alloc and std build with -Zbuild-std under
-  panic=immediate-abort. A hello-world binary still fails to link because a
-  few generic functions referenced only from vtables/data (and by LLVM-built
+- ./y.sh sysroot installs a self-hosted sysroot at dist/sysroot (core, alloc,
+  std, compiler_builtins and dependency rlibs/rmeta). Plain rustc --sysroot
+  and dist/cargo-qbe can compile std-using rlibs (y.sh sysroot-test and
+  y.sh cargo-smoke). A hello-world binary still fails to link because a few
+  generic functions referenced only from vtables/data (and by LLVM-built
   shared-generic dependencies) are not instantiated yet; the main wrapper
   itself is emitted.
 - The backend has a main entry wrapper (main calling the Start lang item), so
@@ -156,9 +157,12 @@ Still missing or partial:
 
 ## Build / test infrastructure
 
-- y.sh implements build/release/test/fmt/clean/dist. The cg_clif-style
-  build_system crate (sysroot builder, test runner library, CI helpers) is not
-  ported yet (M5).
-- CI is a single macOS arm64 job (build + FFI tests + tests/run-pass).
+- y.sh implements prepare/build/release/test/fmt/clean/sysroot/sysroot-test/
+  cargo-smoke/dist. The cg_clif-style build_system Rust crate is not ported;
+  sysroot and smoke tests are shell targets.
+- --emit=asm emits QBE's aarch64 assembly text; --emit=obj emits the direct
+  Mach-O object. tests/emit.sh checks both.
+- CI is a single macOS arm64 job (build + FFI tests + run-pass + emit +
+  sysroot smoke + cargo-qbe smoke).
 - tests/run-pass covers arithmetic, aggregates, scalar edge cases, statics,
   drops, enums, pair values, checked arithmetic and i128/u128.

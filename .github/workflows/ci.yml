@@ -28,3 +28,9 @@ jobs:
 
       - name: Test
         run: ./y.sh test
+
+      - name: Build self-hosted sysroot and smoke test
+        run: ./y.sh sysroot-test
+
+      - name: cargo-qbe smoke test
+        run: ./y.sh cargo-smoke
