@@ -8,9 +8,11 @@ changes.
 
 - core: builds successfully with this backend.
 - core+alloc: builds successfully with this backend.
-- std: builds up to the first unsupported intrinsic (catch_unwind after the
-  latest run). SIMD arguments/returns use the indirect fallback described
-  below; tokenizer/deps compile.
+- std: builds up to the first unsupported SIMD intrinsic (simd_bitmask) with
+  -Cpanic=immediate-abort. With -Cpanic=abort it instead reaches catch_unwind.
+  SIMD arguments/returns use the indirect fallback described below.
+- core is built with -Cpanic=immediate-abort in the std command below, which
+  avoids the catch_unwind intrinsic.
 - A trivial no_std+alloc crate builds against the self-hosted core/alloc.
 - tests/run-pass has a dedicated 128-bit regression test (09_i128.rs).
 
@@ -33,7 +35,7 @@ std:
     QBE_REAL_RUSTC=$(rustup which --toolchain nightly-2026-11-20 rustc) \
     QBE_MBT_BACKEND=/path/to/target/debug/librustc_codegen_qbe_mbt.dylib \
     QBE_MBT_SKIP_HOST_TOOLS=1 QBE_MBT_SKIP_DEPS=1 \
-    RUSTFLAGS='-Cpanic=abort -Cdebug-assertions=off -Coverflow-checks=off -Ccodegen-units=1' \
+    RUSTFLAGS='-Cpanic=immediate-abort -Zunstable-options -Cdebug-assertions=off -Coverflow-checks=off -Ccodegen-units=1' \
     cargo +nightly-2026-11-20 build -Zbuild-std --target aarch64-apple-darwin
 
 ## Workarounds (all visible in the wrapper)
@@ -78,22 +80,25 @@ Starting from M1/M2, core and alloc forced:
 - track_caller, RustCall argument flattening and closure-shim argument
   repacking, virtual (dyn Trait) calls including RustCall (Fn/FnMut) calls;
 - C ABI Cast arguments and single-register Cast returns;
-- a first batch of intrinsic lowering: size_of_val/align_of_val,
-  vtable_size/vtable_align, ptr_metadata, copy/copy_nonoverlapping,
-  write_bytes, typed_swap_nonoverlapping, volatile_load/store,
-  select/select_unpredictable, black_box, likely/unlikely,
-  abort/unreachable, assume and the validity assertions.
+- intrinsic lowering: size_of_val/align_of_val, vtable_size/vtable_align,
+  ptr_metadata, copy/copy_nonoverlapping, write_bytes,
+  typed_swap_nonoverlapping, volatile_load/store, select/select_unpredictable,
+  black_box, likely/unlikely, abort/unreachable, assume and validity
+  assertions, disjoint_bitor, exact_div, arith_offset, ptr_offset_from*,
+  rotate_left/right, funnel shifts, integer min/max, compare_bytes,
+  load/store/RMW/cmpxchg atomics (non-atomic fallback), ctlz/cttz/ctpop/bswap
+  (including i128), saturating add/sub, carrying_mul_add, and libm-backed
+  float intrinsics.
 
 ## Next blockers
 
-1. catch_unwind intrinsic lowering (needed with panic=abort: call the closure
-   and build Ok, or prove the call is dead).
-2. Remaining std intrinsics: atomics, ctlz/cttz/ctpop/bswap, saturating
-   arithmetic, fshl/fshr, float classification, compare_bytes,
-   ptr_offset_from*, SIMD intrinsics.
-3. TLS: real __thread_vars/__thread_data emission plus TLVP relocations in
+1. SIMD intrinsics (simd_bitmask and the rest of the portable-simd family)
+   plus scalarization or vector support and the real vector ABI.
+2. catch_unwind intrinsic lowering for the panic=abort strategy.
+3. Atomics are currently plain load/store/RMW sequences (see the FIXME in
+   codegen_intrinsic); real atomic instructions/orderings are M4.
+4. TLS: real __thread_vars/__thread_data emission plus TLVP relocations in
    qbe.mbt's object writer; currently single-threaded globals.
-4. SIMD lowering (scalarization or vector support) and the real vector ABI.
 5. Panic formatting/unwinding paths (currently traps/hlt and panic=abort only).
 6. Sysroot installer + cargo-qbe integration + a std smoke test.
 

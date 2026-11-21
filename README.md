@@ -21,7 +21,7 @@ Only aarch64-apple-darwin is supported today.
 | M2 | Aggregates by value, arrays, blits, indirect arguments, sret convention | done |
 | M2 | Statics/data/vtables, drops, checked arithmetic, enums, ScalarPair values (&str/slices/tuples), unsizing | done |
 | M2 | Panic messages/unwinding, i128/u128, SIMD, atomics, TLS | i128 done; panic/SIMD/atomics/TLS partial |
-| M3 | Self-hosted sysroot (build-std), core/alloc/std | core+alloc build; std blocked at catch_unwind; see docs/m3-progress.md |
+| M3 | Self-hosted sysroot (build-std), core/alloc/std | core+alloc build; std blocked at SIMD intrinsics; see docs/m3-progress.md |
 | M4 | Weak/linkonce linkage, TLS, atomics, extern C aggregates (QBE :type), inline asm | todo |
 | M5 | Full build_system, CI matrix, docs, optional JIT | partial (y.sh, wrappers, CI, docs) |
 
@@ -34,7 +34,7 @@ checked arithmetic, i128/u128, closures and trait-object vtables. Nine run-pass
 tests cover these areas. See tests/run-pass.
 
 What does not work yet: standard library programs (core and alloc build, but
-std stops at catch_unwind), panic messages (assert failures trap), f16/f128,
+std stops at portable-simd intrinsics), panic messages (assert failures trap), f16/f128,
 unwinding, real TLS (currently single-threaded globals), atomics, SIMD
 lowering, inline assembly, debug info, LTO and weak linkage. Every unsupported
 path either reports a fatal diagnostic or carries a FIXME comment; see

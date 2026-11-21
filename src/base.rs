@@ -3671,6 +3671,174 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         }
     }
 
+    fn i128_mul_limbs(
+        &mut self,
+        a_lo: QbeValue,
+        a_hi: QbeValue,
+        b_lo: QbeValue,
+        b_hi: QbeValue,
+    ) -> Vec<QbeValue> {
+        let mask = QbeValue::Int(0xFFFF_FFFF);
+        let mut al: Vec<QbeValue> = (0..4).map(|_| QbeValue::Int(0)).collect();
+        let mut bl: Vec<QbeValue> = (0..4).map(|_| QbeValue::Int(0)).collect();
+        al[0] = self
+            .f
+            .emit_bin("and", QbeType::I64, a_lo.clone(), mask.clone());
+        al[1] = self
+            .f
+            .emit_bin("shr", QbeType::I64, a_lo, QbeValue::Int(32));
+        al[2] = self
+            .f
+            .emit_bin("and", QbeType::I64, a_hi.clone(), mask.clone());
+        al[3] = self
+            .f
+            .emit_bin("shr", QbeType::I64, a_hi, QbeValue::Int(32));
+        bl[0] = self
+            .f
+            .emit_bin("and", QbeType::I64, b_lo.clone(), mask.clone());
+        bl[1] = self
+            .f
+            .emit_bin("shr", QbeType::I64, b_lo, QbeValue::Int(32));
+        bl[2] = self
+            .f
+            .emit_bin("and", QbeType::I64, b_hi.clone(), mask.clone());
+        bl[3] = self
+            .f
+            .emit_bin("shr", QbeType::I64, b_hi, QbeValue::Int(32));
+        let mut p: Vec<QbeValue> = (0..8).map(|_| QbeValue::Int(0)).collect();
+        for i in 0..4 {
+            let mut carry = QbeValue::Int(0);
+            for j in 0..4 {
+                let prod = self
+                    .f
+                    .emit_bin("mul", QbeType::I64, al[i].clone(), bl[j].clone());
+                let t0 = self.f.emit_bin("add", QbeType::I64, p[i + j].clone(), prod);
+                let t = self.f.emit_bin("add", QbeType::I64, t0, carry.clone());
+                p[i + j] = self
+                    .f
+                    .emit_bin("and", QbeType::I64, t.clone(), mask.clone());
+                carry = self.f.emit_bin("shr", QbeType::I64, t, QbeValue::Int(32));
+            }
+            p[i + 4] = carry;
+        }
+        p
+    }
+
+    fn limbs_add128(&mut self, p: &mut [QbeValue], lo: QbeValue, hi: QbeValue) {
+        let mask = QbeValue::Int(0xFFFF_FFFF);
+        let chunks = [
+            self.f
+                .emit_bin("and", QbeType::I64, lo.clone(), mask.clone()),
+            self.f.emit_bin("shr", QbeType::I64, lo, QbeValue::Int(32)),
+            self.f
+                .emit_bin("and", QbeType::I64, hi.clone(), mask.clone()),
+            self.f.emit_bin("shr", QbeType::I64, hi, QbeValue::Int(32)),
+        ];
+        let mut carry = QbeValue::Int(0);
+        for i in 0..4 {
+            let t0 = self
+                .f
+                .emit_bin("add", QbeType::I64, p[i].clone(), chunks[i].clone());
+            let t = self.f.emit_bin("add", QbeType::I64, t0, carry.clone());
+            p[i] = self
+                .f
+                .emit_bin("and", QbeType::I64, t.clone(), mask.clone());
+            carry = self.f.emit_bin("shr", QbeType::I64, t, QbeValue::Int(32));
+        }
+        for i in 4..8 {
+            let t = self
+                .f
+                .emit_bin("add", QbeType::I64, p[i].clone(), carry.clone());
+            p[i] = self
+                .f
+                .emit_bin("and", QbeType::I64, t.clone(), mask.clone());
+            carry = self.f.emit_bin("shr", QbeType::I64, t, QbeValue::Int(32));
+        }
+    }
+
+    fn limbs_to_pair(&mut self, p: &[QbeValue], start: usize) -> (QbeValue, QbeValue) {
+        let lo_hi = self
+            .f
+            .emit_bin("shl", QbeType::I64, p[start + 1].clone(), QbeValue::Int(32));
+        let lo = self.f.emit_bin("or", QbeType::I64, p[start].clone(), lo_hi);
+        let hi_hi = self
+            .f
+            .emit_bin("shl", QbeType::I64, p[start + 3].clone(), QbeValue::Int(32));
+        let hi = self
+            .f
+            .emit_bin("or", QbeType::I64, p[start + 2].clone(), hi_hi);
+        (lo, hi)
+    }
+
+    fn qbe_select(
+        &mut self,
+        cond: QbeValue,
+        a: QbeValue,
+        b: QbeValue,
+        qbe_ty: QbeType,
+    ) -> QbeValue {
+        let then_blk = self.f.new_block();
+        let else_blk = self.f.new_block();
+        let merge_blk = self.f.new_block();
+        self.f.jnz(cond, then_blk, else_blk);
+        self.f.switch_to_block(then_blk);
+        let a = self.f.emit_un("copy", qbe_ty, a);
+        self.f.jmp(merge_blk);
+        self.f.switch_to_block(else_blk);
+        let b = self.f.emit_un("copy", qbe_ty, b);
+        self.f.jmp(merge_blk);
+        self.f.switch_to_block(merge_blk);
+        self.f.emit_phi(qbe_ty, &[(then_blk, a), (else_blk, b)])
+    }
+
+    fn codegen_funnel_shift(
+        &mut self,
+        a: QbeValue,
+        b: QbeValue,
+        s: QbeValue,
+        qbe_ty: QbeType,
+        width: u64,
+        left: bool,
+    ) -> QbeValue {
+        let wide = qbe_ty == QbeType::I64;
+        let zero = QbeValue::Int(0);
+        let s_zero = self.f.emit_bin(
+            if wide { "ceql" } else { "ceqw" },
+            QbeType::I32,
+            s.clone(),
+            zero,
+        );
+        let zero_blk = self.f.new_block();
+        let shift_blk = self.f.new_block();
+        let merge_blk = self.f.new_block();
+        self.f.jnz(s_zero, zero_blk, shift_blk);
+        self.f.switch_to_block(zero_blk);
+        let zero_val = if left { a.clone() } else { b.clone() };
+        let zero_val = self.f.emit_un("copy", qbe_ty, zero_val);
+        self.f.jmp(merge_blk);
+        self.f.switch_to_block(shift_blk);
+        let width_val = QbeValue::Int(width as i64);
+        let inv = self.f.emit_bin(
+            if wide { "sub" } else { "sub" },
+            qbe_ty,
+            width_val,
+            s.clone(),
+        );
+        let shifted = if left {
+            let hi = self.f.emit_bin("shl", qbe_ty, a.clone(), s.clone());
+            let lo = self.f.emit_bin("shr", qbe_ty, b.clone(), inv);
+            self.f.emit_bin("or", qbe_ty, hi, lo)
+        } else {
+            let lo = self.f.emit_bin("shr", qbe_ty, b.clone(), s.clone());
+            let hi = self.f.emit_bin("shl", qbe_ty, a.clone(), inv);
+            self.f.emit_bin("or", qbe_ty, hi, lo)
+        };
+        self.f.jmp(merge_blk);
+        self.f.switch_to_block(merge_blk);
+        self.f
+            .emit_phi(qbe_ty, &[(zero_blk, zero_val), (shift_blk, shifted)])
+    }
+
     fn codegen_intrinsic(
         &mut self,
         name: &str,
@@ -3759,6 +3927,763 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 let meta = self.operand_metadata(&args[0]);
                 write(self, meta);
             }
+            "unchecked_funnel_shl" | "unchecked_funnel_shr" | "funnel_shl" | "funnel_shr" => {
+                let ty = self.operand_ty(&args[0]);
+                if self.is_i128_ty(ty) {
+                    self.fatal("qbe-mbt: 128-bit funnel shifts are not implemented yet (M4)");
+                }
+                let width = self.layout_of(ty).size.bytes() * 8;
+                let qbe_ty = self.qbe_type_of(ty);
+                let wide = qbe_ty == QbeType::I64;
+                let a = self.operand_scalar(&args[0]);
+                let b = self.operand_scalar(&args[1]);
+                let a = if wide {
+                    cast::canon_to_l(self.f, a, qbe_ty, false)
+                } else {
+                    cast::canon_to_w(self.f, a, qbe_ty, false)
+                };
+                let b = if wide {
+                    cast::canon_to_l(self.f, b, qbe_ty, false)
+                } else {
+                    cast::canon_to_w(self.f, b, qbe_ty, false)
+                };
+                let s = self.operand_scalar(&args[2]);
+                let s_ty = self.qbe_type_of(self.operand_ty(&args[2]));
+                let s = if wide {
+                    if s_ty == QbeType::I64 || s_ty == QbeType::Ptr {
+                        s
+                    } else {
+                        cast::canon_to_l(self.f, s, s_ty, false)
+                    }
+                } else {
+                    cast::truncate_int(self.f, s, s_ty, QbeType::I32)
+                };
+                let left = name.ends_with("shl");
+                let v = self.codegen_funnel_shift(a, b, s, qbe_ty, width, left);
+                write(self, v);
+            }
+            n if matches!(
+                n,
+                "fabs"
+                    | "sqrt"
+                    | "floor"
+                    | "ceil"
+                    | "trunc"
+                    | "round"
+                    | "rint"
+                    | "nearbyint"
+                    | "roundeven"
+                    | "sin"
+                    | "cos"
+                    | "tan"
+                    | "exp"
+                    | "exp2"
+                    | "log"
+                    | "log2"
+                    | "log10"
+                    | "fma"
+                    | "copysign"
+                    | "minnum"
+                    | "maxnum"
+                    | "pow"
+                    | "powf"
+                    | "powi"
+                    | "fmod"
+            ) =>
+            {
+                let ty = self.operand_ty(&args[0]);
+                let qbe_ty = self.qbe_type_of(ty);
+                let is_f32 = qbe_ty == QbeType::F32;
+                let sym = match (name, is_f32) {
+                    ("fabs", false) => "fabs",
+                    ("fabs", true) => "fabsf",
+                    ("sqrt", false) => "sqrt",
+                    ("sqrt", true) => "sqrtf",
+                    ("floor", false) => "floor",
+                    ("floor", true) => "floorf",
+                    ("ceil", false) => "ceil",
+                    ("ceil", true) => "ceilf",
+                    ("trunc", false) => "trunc",
+                    ("trunc", true) => "truncf",
+                    ("round", false) => "round",
+                    ("round", true) => "roundf",
+                    ("rint", false) => "rint",
+                    ("rint", true) => "rintf",
+                    ("nearbyint", false) => "nearbyint",
+                    ("nearbyint", true) => "nearbyintf",
+                    ("roundeven", false) => "rint",
+                    ("roundeven", true) => "rintf",
+                    ("sin", false) => "sin",
+                    ("sin", true) => "sinf",
+                    ("cos", false) => "cos",
+                    ("cos", true) => "cosf",
+                    ("tan", false) => "tan",
+                    ("tan", true) => "tanf",
+                    ("exp", false) => "exp",
+                    ("exp", true) => "expf",
+                    ("exp2", false) => "exp2",
+                    ("exp2", true) => "exp2f",
+                    ("log", false) => "log",
+                    ("log", true) => "logf",
+                    ("log2", false) => "log2",
+                    ("log2", true) => "log2f",
+                    ("log10", false) => "log10",
+                    ("log10", true) => "log10f",
+                    ("fma", false) => "fma",
+                    ("fma", true) => "fmaf",
+                    ("copysign", false) => "copysign",
+                    ("copysign", true) => "copysignf",
+                    ("minnum", false) => "fmin",
+                    ("minnum", true) => "fminf",
+                    ("maxnum", false) => "fmax",
+                    ("maxnum", true) => "fmaxf",
+                    ("pow", false) | ("powf", false) | ("powi", false) => "pow",
+                    ("pow", true) | ("powf", true) | ("powi", true) => "powf",
+                    ("fmod", false) => "fmod",
+                    ("fmod", true) => "fmodf",
+                    _ => self.fatal(format!("qbe-mbt: unsupported float intrinsic {name}")),
+                };
+                let mut call_args = Vec::new();
+                let nargs = if name == "fma" {
+                    3
+                } else if name == "fabs"
+                    || name == "sqrt"
+                    || name == "floor"
+                    || name == "ceil"
+                    || name == "trunc"
+                    || name == "round"
+                    || name == "rint"
+                    || name == "nearbyint"
+                    || name == "roundeven"
+                    || name == "sin"
+                    || name == "cos"
+                    || name == "tan"
+                    || name == "exp"
+                    || name == "exp2"
+                    || name == "log"
+                    || name == "log2"
+                    || name == "log10"
+                {
+                    1
+                } else {
+                    2
+                };
+                for i in 0..nargs {
+                    if name == "powi" && i == 1 {
+                        let exp = self.operand_scalar(&args[1]);
+                        let exp = cast::int_to_float(self.f, exp, QbeType::I32, qbe_ty, true);
+                        call_args.push((qbe_ty, exp));
+                    } else {
+                        let v = self.operand_scalar(&args[i]);
+                        call_args.push((qbe_ty, v));
+                    }
+                }
+                let res = self.f.emit_call(sym, Some(qbe_ty), &call_args);
+                write(self, res.unwrap_or(QbeValue::Int(0)));
+            }
+            n if n.starts_with("atomic_") => {
+                // FIXME(qbe-mbt): QBE has no atomic instructions. These are
+                // plain load/store/RMW sequences, so multi-threaded atomicity
+                // and ordering are not guaranteed yet (M4). They are correct
+                // for single-threaded programs.
+
+                let ptr_ty = self.operand_ty(&args[0]);
+                let pointee = match ptr_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: {name} on {other:?}")),
+                };
+                if self.is_i128_ty(pointee) {
+                    let ptr = self.operand_scalar(&args[0]);
+                    match name {
+                        "atomic_load" => {
+                            let (lo, hi) = self.load_i128(ptr);
+                            let (dest_addr, _) = self.place_addr(destination);
+                            self.store_i128(dest_addr, lo, hi);
+                        }
+                        "atomic_store" => {
+                            let src = self.operand_i128(&args[1]);
+                            let (lo, hi) = self.load_i128(src);
+                            self.store_i128(ptr, lo, hi);
+                        }
+                        "atomic_xchg" => {
+                            let (lo, hi) = self.load_i128(ptr.clone());
+                            let src = self.operand_i128(&args[1]);
+                            let (new_lo, new_hi) = self.load_i128(src);
+                            self.store_i128(ptr, new_lo, new_hi);
+                            let (dest_addr, _) = self.place_addr(destination);
+                            self.store_i128(dest_addr, lo, hi);
+                        }
+                        "atomic_cxchg" | "atomic_cxchgweak" => {
+                            let (old_lo, old_hi) = self.load_i128(ptr.clone());
+                            let cmp_addr = self.operand_i128(&args[1]);
+                            let (cmp_lo, cmp_hi) = self.load_i128(cmp_addr);
+                            let eq = self.i128_cmp_flag(
+                                mir::BinOp::Eq,
+                                old_lo.clone(),
+                                old_hi.clone(),
+                                cmp_lo,
+                                cmp_hi,
+                                false,
+                            );
+                            let store_blk = self.f.new_block();
+                            let merge_blk = self.f.new_block();
+                            self.f.jnz(eq.clone(), store_blk, merge_blk);
+                            self.f.switch_to_block(store_blk);
+                            let new_addr = self.operand_i128(&args[2]);
+                            let (new_lo, new_hi) = self.load_i128(new_addr);
+                            self.store_i128(ptr, new_lo, new_hi);
+                            self.f.jmp(merge_blk);
+                            self.f.switch_to_block(merge_blk);
+                            let dest_layout = self.layout_of(self.place_ty(destination));
+                            let (dest_addr, _) = self.place_addr(destination);
+                            let off0 = dest_layout.fields.offset(0).bytes();
+                            let off1 = dest_layout.fields.offset(1).bytes();
+                            let addr0 = self.add_off(dest_addr.clone(), off0);
+                            self.store_i128(addr0, old_lo, old_hi);
+                            let addr1 = self.add_off(dest_addr, off1);
+                            self.store_typed(addr1, QbeType::I8, eq);
+                        }
+                        "atomic_fence" => {}
+                        other => self.fatal(format!(
+                            "qbe-mbt: {other} on i128 is not implemented yet (M4)"
+                        )),
+                    }
+                    match target {
+                        Some(t) => {
+                            let b = self.blocks[t.index()];
+                            self.f.jmp(b);
+                        }
+                        None => self.f.emit_void0("hlt"),
+                    }
+                    return;
+                }
+                let qbe_ty = self.qbe_type_of(pointee);
+                let ptr = self.operand_scalar(&args[0]);
+                match name {
+                    "atomic_load" => {
+                        let v = self.load_typed(ptr, qbe_ty);
+                        write(self, v);
+                    }
+                    "atomic_store" => {
+                        let v = self.operand_scalar(&args[1]);
+                        self.store_typed(ptr, qbe_ty, v);
+                    }
+                    "atomic_xchg" => {
+                        let old = self.load_typed(ptr.clone(), qbe_ty);
+                        let new = self.operand_scalar(&args[1]);
+                        self.store_typed(ptr, qbe_ty, new);
+                        write(self, old);
+                    }
+                    "atomic_cxchg" | "atomic_cxchgweak" => {
+                        let old = self.load_typed(ptr.clone(), qbe_ty);
+                        let cmp = self.operand_scalar(&args[1]);
+                        let new = self.operand_scalar(&args[2]);
+                        let eq = self.f.emit_bin(
+                            if qbe_ty == QbeType::I64 || qbe_ty == QbeType::Ptr {
+                                "ceql"
+                            } else {
+                                "ceqw"
+                            },
+                            QbeType::I32,
+                            old.clone(),
+                            cmp,
+                        );
+                        let store_blk = self.f.new_block();
+                        let merge_blk = self.f.new_block();
+                        self.f.jnz(eq.clone(), store_blk, merge_blk);
+                        self.f.switch_to_block(store_blk);
+                        self.store_typed(ptr.clone(), qbe_ty, new);
+                        self.f.jmp(merge_blk);
+                        self.f.switch_to_block(merge_blk);
+                        let dest_layout = self.layout_of(self.place_ty(destination));
+                        let off0 = dest_layout.fields.offset(0).bytes();
+                        let off1 = dest_layout.fields.offset(1).bytes();
+                        let (dest_addr, _) = self.place_addr(destination);
+                        let addr0 = self.add_off(dest_addr.clone(), off0);
+                        self.store_typed(addr0, qbe_ty, old);
+                        let addr1 = self.add_off(dest_addr, off1);
+                        self.store_typed(addr1, QbeType::I8, eq);
+                    }
+                    "atomic_fence" => {}
+                    _ => {
+                        let old = self.load_typed(ptr.clone(), qbe_ty);
+                        let rhs = self.operand_scalar(&args[1]);
+                        let new = match name {
+                            "atomic_add" | "atomic_xadd" => {
+                                self.f.emit_bin("add", qbe_ty, old.clone(), rhs)
+                            }
+                            "atomic_sub" | "atomic_xsub" => {
+                                self.f.emit_bin("sub", qbe_ty, old.clone(), rhs)
+                            }
+                            "atomic_and" => self.f.emit_bin("and", qbe_ty, old.clone(), rhs),
+                            "atomic_andn" => {
+                                let not = self.f.emit_bin("xor", qbe_ty, rhs, QbeValue::Int(-1));
+                                self.f.emit_bin("and", qbe_ty, old.clone(), not)
+                            }
+                            "atomic_or" => self.f.emit_bin("or", qbe_ty, old.clone(), rhs),
+                            "atomic_xor" => self.f.emit_bin("xor", qbe_ty, old.clone(), rhs),
+                            "atomic_nand" => {
+                                let and = self.f.emit_bin("and", qbe_ty, old.clone(), rhs);
+                                self.f.emit_bin("xor", qbe_ty, and, QbeValue::Int(-1))
+                            }
+                            "atomic_max" | "atomic_min" | "atomic_umax" | "atomic_umin" => {
+                                let signed = name == "atomic_max" || name == "atomic_min";
+                                let is_max = name.ends_with("max");
+                                let cmp = match (signed, is_max) {
+                                    (true, true) => "csgtl",
+                                    (true, false) => "csltl",
+                                    (false, true) => "cugtl",
+                                    (false, false) => "cultl",
+                                };
+                                let cond =
+                                    self.f.emit_bin(cmp, QbeType::I32, old.clone(), rhs.clone());
+                                self.qbe_select(cond, rhs, old.clone(), qbe_ty)
+                            }
+                            other => {
+                                self.fatal(format!("qbe-mbt: {other} is not implemented yet (M4)"))
+                            }
+                        };
+                        self.store_typed(ptr, qbe_ty, new);
+                        write(self, old);
+                    }
+                }
+            }
+            "ctpop" | "ctlz" | "cttz" | "ctlz_nonzero" | "cttz_nonzero" | "bswap" => {
+                let ty = self.operand_ty(&args[0]);
+                if self.is_i128_ty(ty) {
+                    let src = self.operand_i128(&args[0]);
+                    let (lo, hi) = self.load_i128(src);
+                    let (dest_addr, _) = self.place_addr(destination);
+                    match name {
+                        "ctpop" => {
+                            let lo = self
+                                .f
+                                .emit_call(
+                                    "__popcountdi2",
+                                    Some(QbeType::I32),
+                                    &[(QbeType::I64, lo)],
+                                )
+                                .unwrap();
+                            let hi = self
+                                .f
+                                .emit_call(
+                                    "__popcountdi2",
+                                    Some(QbeType::I32),
+                                    &[(QbeType::I64, hi)],
+                                )
+                                .unwrap();
+                            let sum = self.f.emit_bin("add", QbeType::I32, lo, hi);
+                            let sum =
+                                cast::int_to_int(self.f, sum, QbeType::I32, QbeType::I64, false);
+                            self.store_i128(dest_addr, sum, QbeValue::Int(0));
+                        }
+                        n if n.starts_with("cttz") => {
+                            let zero =
+                                self.f
+                                    .emit_bin("ceql", QbeType::I32, lo.clone(), QbeValue::Int(0));
+                            let lo_c = self
+                                .f
+                                .emit_call("__ctzdi2", Some(QbeType::I32), &[(QbeType::I64, lo)])
+                                .unwrap();
+                            let hi_c = self
+                                .f
+                                .emit_call("__ctzdi2", Some(QbeType::I32), &[(QbeType::I64, hi)])
+                                .unwrap();
+                            let hi_c =
+                                self.f
+                                    .emit_bin("add", QbeType::I32, hi_c, QbeValue::Int(64));
+                            let v = self.qbe_select(zero, hi_c, lo_c, QbeType::I32);
+                            let v = cast::int_to_int(self.f, v, QbeType::I32, QbeType::I64, false);
+                            self.store_i128(dest_addr, v, QbeValue::Int(0));
+                        }
+                        n if n.starts_with("ctlz") => {
+                            let zero =
+                                self.f
+                                    .emit_bin("ceql", QbeType::I32, hi.clone(), QbeValue::Int(0));
+                            let lo_c = self
+                                .f
+                                .emit_call("__clzdi2", Some(QbeType::I32), &[(QbeType::I64, lo)])
+                                .unwrap();
+                            let hi_c = self
+                                .f
+                                .emit_call("__clzdi2", Some(QbeType::I32), &[(QbeType::I64, hi)])
+                                .unwrap();
+                            let lo_c =
+                                self.f
+                                    .emit_bin("add", QbeType::I32, lo_c, QbeValue::Int(64));
+                            let v = self.qbe_select(zero, lo_c, hi_c, QbeType::I32);
+                            let v = cast::int_to_int(self.f, v, QbeType::I32, QbeType::I64, false);
+                            self.store_i128(dest_addr, v, QbeValue::Int(0));
+                        }
+                        "bswap" => {
+                            let lo = self
+                                .f
+                                .emit_call("__bswapdi2", Some(QbeType::I64), &[(QbeType::I64, lo)])
+                                .unwrap();
+                            let hi = self
+                                .f
+                                .emit_call("__bswapdi2", Some(QbeType::I64), &[(QbeType::I64, hi)])
+                                .unwrap();
+                            self.store_i128(dest_addr, hi, lo);
+                        }
+                        other => self.fatal(format!(
+                            "qbe-mbt: 128-bit {other} is not implemented yet (M4)"
+                        )),
+                    }
+                    match target {
+                        Some(t) => {
+                            let b = self.blocks[t.index()];
+                            self.f.jmp(b);
+                        }
+                        None => self.f.emit_void0("hlt"),
+                    }
+                    return;
+                }
+                let width = self.layout_of(ty).size.bytes() * 8;
+                let qbe_ty = self.qbe_type_of(ty);
+                let mut v = self.operand_scalar(&args[0]);
+                if width <= 16 {
+                    v = cast::canon_to_w(self.f, v, qbe_ty, false);
+                } else if width == 32 {
+                    v = cast::canon_to_w(self.f, v, qbe_ty, false);
+                } else {
+                    v = cast::canon_to_l(self.f, v, qbe_ty, false);
+                }
+                let (sym, arg_ty, ret_ty) = if name == "bswap" {
+                    if width <= 16 {
+                        // 16-bit byte swap, done with shifts.
+                        let mask = QbeValue::Int(0xFF);
+                        let lo = self
+                            .f
+                            .emit_bin("and", QbeType::I32, v.clone(), mask.clone());
+                        let hi = self.f.emit_bin("shr", QbeType::I32, v, QbeValue::Int(8));
+                        let lo = self.f.emit_bin("shl", QbeType::I32, lo, QbeValue::Int(8));
+                        let swapped = self.f.emit_bin("or", QbeType::I32, lo, hi);
+                        write(self, swapped);
+                        match target {
+                            Some(t) => {
+                                let b = self.blocks[t.index()];
+                                self.f.jmp(b);
+                            }
+                            None => self.f.emit_void0("hlt"),
+                        }
+                        return;
+                    } else if width == 32 {
+                        ("__bswapsi2", QbeType::I32, QbeType::I32)
+                    } else {
+                        ("__bswapdi2", QbeType::I64, QbeType::I64)
+                    }
+                } else if width <= 32 {
+                    match name {
+                        "ctpop" => ("__popcountsi2", QbeType::I32, QbeType::I32),
+                        n if n.starts_with("ctlz") => ("__clzsi2", QbeType::I32, QbeType::I32),
+                        _ => ("__ctzsi2", QbeType::I32, QbeType::I32),
+                    }
+                } else {
+                    match name {
+                        "ctpop" => ("__popcountdi2", QbeType::I64, QbeType::I32),
+                        n if n.starts_with("ctlz") => ("__clzdi2", QbeType::I64, QbeType::I32),
+                        _ => ("__ctzdi2", QbeType::I64, QbeType::I32),
+                    }
+                };
+                let res = self.f.emit_call(sym, Some(ret_ty), &[(arg_ty, v)]);
+                let mut res = res.unwrap_or(QbeValue::Int(0));
+                if name.starts_with("ctlz") && width < 32 {
+                    res = self.f.emit_bin(
+                        "sub",
+                        QbeType::I32,
+                        res,
+                        QbeValue::Int((32 - width) as i64),
+                    );
+                }
+                let res = cast::int_to_int(self.f, res, ret_ty, qbe_ty, false);
+                write(self, res);
+            }
+            "ptr_offset_from" | "ptr_offset_from_unsigned" => {
+                let ptr_ty = self.operand_ty(&args[0]);
+                let pointee = match ptr_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: {name} on {other:?}")),
+                };
+                let size = self.layout_of(pointee).size.bytes();
+                let ptr = self.operand_scalar(&args[0]);
+                let base = self.operand_scalar(&args[1]);
+                let diff = self.f.emit_bin("sub", QbeType::I64, ptr, base);
+                let v = if size == 1 {
+                    diff
+                } else {
+                    self.f.emit_bin(
+                        if name.ends_with("unsigned") {
+                            "udiv"
+                        } else {
+                            "div"
+                        },
+                        QbeType::I64,
+                        diff,
+                        QbeValue::Int(size as i64),
+                    )
+                };
+                write(self, v);
+            }
+            "arith_offset" => {
+                let ptr_ty = self.operand_ty(&args[0]);
+                let pointee = match ptr_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: arith_offset on {other:?}")),
+                };
+                let size = self.layout_of(pointee).size.bytes();
+                let ptr = self.operand_scalar(&args[0]);
+                let off = self.operand_scalar(&args[1]);
+                let off = cast::canon_to_l(
+                    self.f,
+                    off,
+                    self.qbe_type_of(self.operand_ty(&args[1])),
+                    true,
+                );
+                let bytes = self
+                    .f
+                    .emit_bin("mul", QbeType::I64, off, QbeValue::Int(size as i64));
+                let v = self.f.emit_bin("add", QbeType::Ptr, ptr, bytes);
+                write(self, v);
+            }
+            "rotate_left" | "rotate_right" => {
+                let ty = self.operand_ty(&args[0]);
+                let left = name == "rotate_left";
+                if self.is_i128_ty(ty) {
+                    let src = self.operand_i128(&args[0]);
+                    let (lo, hi) = self.load_i128(src);
+                    let s = self.operand_scalar(&args[1]);
+                    let s = cast::canon_to_l(
+                        self.f,
+                        s,
+                        self.qbe_type_of(self.operand_ty(&args[1])),
+                        false,
+                    );
+                    let s = self.f.emit_bin("and", QbeType::I64, s, QbeValue::Int(127));
+                    let inv = self
+                        .f
+                        .emit_bin("sub", QbeType::I64, QbeValue::Int(128), s.clone());
+                    let (a_lo, a_hi) =
+                        self.i128_shift(lo.clone(), hi.clone(), s.clone(), left, false);
+                    let (b_lo, b_hi) = self.i128_shift(lo, hi, inv, !left, false);
+                    let out_lo = self.f.emit_bin("or", QbeType::I64, a_lo, b_lo);
+                    let out_hi = self.f.emit_bin("or", QbeType::I64, a_hi, b_hi);
+                    let (dest_addr, _) = self.place_addr(destination);
+                    self.store_i128(dest_addr, out_lo, out_hi);
+                } else {
+                    let qbe_ty = self.qbe_type_of(ty);
+                    let width = self.layout_of(ty).size.bytes() * 8;
+                    let wide = qbe_ty == QbeType::I64;
+                    let a = self.operand_scalar(&args[0]);
+                    let a = if wide {
+                        cast::canon_to_l(self.f, a, qbe_ty, false)
+                    } else {
+                        cast::canon_to_w(self.f, a, qbe_ty, false)
+                    };
+                    let s = self.operand_scalar(&args[1]);
+                    let s_ty = self.qbe_type_of(self.operand_ty(&args[1]));
+                    let s = if wide {
+                        if s_ty == QbeType::I64 || s_ty == QbeType::Ptr {
+                            s
+                        } else {
+                            cast::canon_to_l(self.f, s, s_ty, false)
+                        }
+                    } else {
+                        cast::truncate_int(self.f, s, s_ty, QbeType::I32)
+                    };
+                    let s = self.f.emit_bin(
+                        "and",
+                        if wide { QbeType::I64 } else { QbeType::I32 },
+                        s,
+                        QbeValue::Int((width - 1) as i64),
+                    );
+                    let v = self.codegen_funnel_shift(a.clone(), a, s, qbe_ty, width, left);
+                    write(self, v);
+                }
+            }
+            "carrying_mul_add" => {
+                let a_addr = self.operand_i128(&args[0]);
+                let b_addr = self.operand_i128(&args[1]);
+                let c_addr = self.operand_i128(&args[2]);
+                let d_addr = self.operand_i128(&args[3]);
+                let (a_lo, a_hi) = self.load_i128(a_addr);
+                let (b_lo, b_hi) = self.load_i128(b_addr);
+                let (c_lo, c_hi) = self.load_i128(c_addr);
+                let (d_lo, d_hi) = self.load_i128(d_addr);
+                let mut p = self.i128_mul_limbs(a_lo, a_hi, b_lo, b_hi);
+                self.limbs_add128(&mut p, c_lo, c_hi);
+                self.limbs_add128(&mut p, d_lo, d_hi);
+                let (low_lo, low_hi) = self.limbs_to_pair(&p, 0);
+                let (high_lo, high_hi) = self.limbs_to_pair(&p, 4);
+                let dest_layout = self.layout_of(self.place_ty(destination));
+                let (dest_addr, _) = self.place_addr(destination);
+                let off0 = dest_layout.fields.offset(0).bytes();
+                let off1 = dest_layout.fields.offset(1).bytes();
+                let addr0 = self.add_off(dest_addr.clone(), off0);
+                self.store_i128(addr0, low_lo, low_hi);
+                let addr1 = self.add_off(dest_addr, off1);
+                self.store_i128(addr1, high_lo, high_hi);
+            }
+            "saturating_add" | "saturating_sub" => {
+                let ty = self.operand_ty(&args[0]);
+                let op = if name == "saturating_add" {
+                    mir::BinOp::Add
+                } else {
+                    mir::BinOp::Sub
+                };
+                let signed = common::ty_is_signed(ty);
+                if self.is_i128_ty(ty) {
+                    let tuple_ty = Ty::new_tup(self.tcx, &[ty, self.tcx.types.bool]);
+                    let tuple_layout = self.layout_of(tuple_ty);
+                    let tmp = self
+                        .f
+                        .emit_alloc(tuple_layout.size.bytes(), tuple_layout.align.bytes());
+                    self.codegen_i128_with_overflow(
+                        if op == mir::BinOp::Add {
+                            mir::BinOp::AddWithOverflow
+                        } else {
+                            mir::BinOp::SubWithOverflow
+                        },
+                        &args[0],
+                        &args[1],
+                        tmp.clone(),
+                        tuple_layout,
+                    );
+                    let off0 = tuple_layout.fields.offset(0).bytes();
+                    let off1 = tuple_layout.fields.offset(1).bytes();
+                    let value_addr = self.add_off(tmp.clone(), off0);
+                    let (res_lo, res_hi) = self.load_i128(value_addr);
+                    let flag_addr = self.add_off(tmp, off1);
+                    let overflow = self.load_typed(flag_addr, QbeType::I8);
+                    let a_addr = self.operand_i128(&args[0]);
+                    let (_, a_hi) = self.load_i128(a_addr);
+                    let neg = self
+                        .f
+                        .emit_bin("csltl", QbeType::I32, a_hi, QbeValue::Int(0));
+                    let (min_lo, min_hi, max_lo, max_hi) = if signed {
+                        (
+                            QbeValue::Int(0),
+                            QbeValue::Int(i64::MIN),
+                            QbeValue::Int(-1),
+                            QbeValue::Int(-1),
+                        )
+                    } else {
+                        (
+                            QbeValue::Int(0),
+                            QbeValue::Int(0),
+                            QbeValue::Int(-1),
+                            QbeValue::Int(-1),
+                        )
+                    };
+                    let sat_lo = self.qbe_select(neg.clone(), min_lo, max_lo, QbeType::I64);
+                    let sat_hi = self.qbe_select(neg, min_hi, max_hi, QbeType::I64);
+                    let out_lo = self.qbe_select(overflow.clone(), sat_lo, res_lo, QbeType::I64);
+                    let out_hi = self.qbe_select(overflow, sat_hi, res_hi, QbeType::I64);
+                    let (dest_addr, _) = self.place_addr(destination);
+                    self.store_i128(dest_addr, out_lo, out_hi);
+                } else {
+                    let qbe_ty = self.qbe_type_of(ty);
+                    let width = self.layout_of(ty).size.bytes() * 8;
+                    let val = self.codegen_binop(op, &args[0], &args[1], ty);
+                    let wide = qbe_ty == QbeType::I64;
+                    let a = self.operand_scalar(&args[0]);
+                    let a = if wide {
+                        cast::canon_to_l(self.f, a, qbe_ty, signed)
+                    } else {
+                        cast::canon_to_w(self.f, a, qbe_ty, signed)
+                    };
+                    let b = self.operand_scalar(&args[1]);
+                    let b = if wide {
+                        cast::canon_to_l(self.f, b, qbe_ty, signed)
+                    } else {
+                        cast::canon_to_w(self.f, b, qbe_ty, signed)
+                    };
+                    let (cslt, ceq, cne, cult) = if wide {
+                        ("csltl", "ceql", "cnel", "cultl")
+                    } else {
+                        ("csltw", "ceqw", "cnew", "cultw")
+                    };
+                    let overflow = if signed {
+                        let sa = self
+                            .f
+                            .emit_bin(cslt, QbeType::I32, a.clone(), QbeValue::Int(0));
+                        let sb = self
+                            .f
+                            .emit_bin(cslt, QbeType::I32, b.clone(), QbeValue::Int(0));
+                        let sr = self
+                            .f
+                            .emit_bin(cslt, QbeType::I32, val.clone(), QbeValue::Int(0));
+                        if op == mir::BinOp::Add {
+                            let same = self.f.emit_bin(ceq, QbeType::I32, sa.clone(), sb);
+                            let changed = self.f.emit_bin(cne, QbeType::I32, sr, sa);
+                            self.f.emit_bin("and", QbeType::I32, same, changed)
+                        } else {
+                            let diff = self.f.emit_bin(cne, QbeType::I32, sa.clone(), sb);
+                            let changed = self.f.emit_bin(cne, QbeType::I32, sr, sa);
+                            self.f.emit_bin("and", QbeType::I32, diff, changed)
+                        }
+                    } else if op == mir::BinOp::Add {
+                        self.f.emit_bin(cult, QbeType::I32, val.clone(), a.clone())
+                    } else {
+                        self.f.emit_bin(cult, QbeType::I32, a.clone(), b.clone())
+                    };
+                    let (min, max) = if signed {
+                        if wide {
+                            (i64::MIN, i64::MAX)
+                        } else if width == 32 {
+                            (i32::MIN as i64, i32::MAX as i64)
+                        } else {
+                            (-(1i64 << (width - 1)), (1i64 << (width - 1)) - 1)
+                        }
+                    } else if wide {
+                        (0, -1)
+                    } else if width == 32 {
+                        (0, u32::MAX as i64)
+                    } else {
+                        (0, ((1i64 << width) - 1))
+                    };
+                    let neg = self.f.emit_bin(cslt, QbeType::I32, a, QbeValue::Int(0));
+                    let sat = if signed {
+                        self.qbe_select(neg, QbeValue::Int(min), QbeValue::Int(max), qbe_ty)
+                    } else {
+                        QbeValue::Int(max)
+                    };
+                    let out = self.qbe_select(overflow, sat, val, qbe_ty);
+                    write(self, out);
+                }
+            }
+            "integer_max" | "integer_min" => {
+                let ty = self.operand_ty(&args[0]);
+                let qbe_ty = self.qbe_type_of(ty);
+                let signed = common::ty_is_signed(ty);
+                let wide = qbe_ty == QbeType::I64;
+                let a = self.operand_scalar(&args[0]);
+                let b = self.operand_scalar(&args[1]);
+                let is_max = name == "integer_max";
+                let cmp = match (signed, is_max, wide) {
+                    (true, true, true) => "csgtl",
+                    (true, false, true) => "csltl",
+                    (false, true, true) => "cugtl",
+                    (false, false, true) => "cultl",
+                    (true, true, false) => "csgtw",
+                    (true, false, false) => "csltw",
+                    (false, true, false) => "cugtw",
+                    (false, false, false) => "cultw",
+                };
+                let cond = self.f.emit_bin(cmp, QbeType::I32, a.clone(), b.clone());
+                let v = self.qbe_select(cond, a, b, qbe_ty);
+                write(self, v);
+            }
+            "disjoint_bitor" => {
+                let ty = self.operand_ty(&args[0]);
+                let v = self.codegen_binop(mir::BinOp::BitOr, &args[0], &args[1], ty);
+                write(self, v);
+            }
+            "exact_div" => {
+                let ty = self.operand_ty(&args[0]);
+                let v = self.codegen_binop(mir::BinOp::Div, &args[0], &args[1], ty);
+                write(self, v);
+            }
             "select" | "select_unpredictable" => {
                 let ty = self.operand_ty(&args[1]);
                 let qbe_ty = self.qbe_type_of(ty);
@@ -3782,6 +4707,25 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             "likely" | "unlikely" => {
                 let v = self.operand_scalar(&args[0]);
                 write(self, v);
+            }
+            "compare_bytes" => {
+                let a = self.operand_scalar(&args[0]);
+                let b = self.operand_scalar(&args[1]);
+                let len = self.operand_scalar(&args[2]);
+                let r = self
+                    .f
+                    .emit_call(
+                        "memcmp",
+                        Some(QbeType::I32),
+                        &[(QbeType::Ptr, a), (QbeType::Ptr, b), (QbeType::I64, len)],
+                    )
+                    .unwrap();
+                let neg = self
+                    .f
+                    .emit_bin("csltw", QbeType::I32, r.clone(), QbeValue::Int(0));
+                let pos = self.f.emit_bin("csgtw", QbeType::I32, r, QbeValue::Int(0));
+                let out = self.f.emit_bin("sub", QbeType::I32, pos, neg);
+                write(self, out);
             }
             "copy" => {
                 let ptr_ty = self.operand_ty(&args[0]);
@@ -3911,7 +4855,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 let val = self.operand_scalar(&args[1]);
                 self.store_typed(addr, self.qbe_type_of(pointee), val);
             }
-            "abort" => {
+            "abort" | "abort_immediate" => {
                 self.f.emit_call("abort", None, &[]);
             }
             "unreachable" => {
@@ -3932,6 +4876,10 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     let (dst_addr, _) = self.place_addr(destination);
                     self.copy_place(dst_addr, src, size);
                 }
+            }
+            "cold_path" => {}
+            "is_val_statically_known" => {
+                write(self, QbeValue::Int(0));
             }
             "assume"
             | "assert_zero_valid"
