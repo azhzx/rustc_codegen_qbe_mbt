@@ -215,8 +215,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
                 ty::InstanceKind::Shim(_) => true,
                 ty::InstanceKind::Item(def_id) => {
                     tcx.def_kind(def_id) == rustc_hir::def::DefKind::Closure
-                        || (user_crate
-                            && (symbol_lc.contains("drop") || symbol_lc.contains("call")))
+                        || (user_crate && symbol_lc.contains("drop"))
                 }
                 _ => false,
             };

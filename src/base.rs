@@ -2462,6 +2462,11 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         );
                     }
                 };
+                if let mir::AggregateKind::Adt(_, variant, _args, _user_ty, _field) = &**kind {
+                    if matches!(layout.variants, rustc_abi::Variants::Multiple { .. }) {
+                        self.codegen_set_discriminant(place, *variant);
+                    }
+                }
                 let array_elem_size = match ty.kind() {
                     ty::Array(elem, _) => Some(self.layout_of(*elem).size.bytes()),
                     _ => None,
@@ -3012,10 +3017,12 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 // (newtype structs, single-field variants, niche-encoded
                 // enums) is represented by that scalar.
                 if common::ty_scalar_qbe_type(self.tcx, target_ty).is_some() {
-                    if ops.len() == 1 {
+                    let layout = self.layout_of(target_ty);
+                    if ops.len() == 1
+                        && !matches!(layout.variants, rustc_abi::Variants::Multiple { .. })
+                    {
                         return self.operand_scalar(ops.iter().next().unwrap());
                     }
-                    let layout = self.layout_of(target_ty);
                     let variant = match &**kind {
                         mir::AggregateKind::Adt(_, variant, _, _, _) => Some(*variant),
                         _ => None,

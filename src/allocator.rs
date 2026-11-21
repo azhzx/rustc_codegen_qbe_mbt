@@ -1,11 +1,17 @@
 //! Allocator shims, adapted from cg_clif src/allocator.rs.
 //!
-//! rustc asks the backend to emit one C-ABI wrapper per allocator method:
-//! __rust_alloc calls __rdl_alloc, and so on. The __rdl_* functions live in the
-//! alloc crate (compiled separately), so the wrappers are simple direct calls.
+//! For the default System allocator these wrappers call libc directly:
+//! malloc/free/realloc/calloc, with posix_memalign for over-aligned
+//! allocations. Calling __rdl_alloc instead goes through a
+//! Result<*mut u8, AllocError> return that is not yet ABI-compatible with
+//! this backend's aggregate lowering.
+//!
+//! FIXME(qbe-mbt): a user #[global_allocator] still gets these libc wrappers,
+//! not the custom allocator methods. Supporting custom allocators needs the
+//! AllocatorMethod special/global distinction wired through this function.
 
 use rustc_ast::expand::allocator::{
-    AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, default_fn_name, global_fn_name,
+    AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, SpecialAllocatorMethod, global_fn_name,
 };
 use rustc_symbol_mangling::mangle_internal_symbol;
 
@@ -40,18 +46,75 @@ pub(crate) fn codegen(tcx: TyCtxt<'_>, module: &mut QbeModule, methods: &[Alloca
                 .fatal("qbe-mbt: invalid allocator result type"),
         };
         let from = mangle_internal_symbol(tcx, &global_fn_name(method.name));
-        let to = mangle_internal_symbol(tcx, &default_fn_name(method.name));
         let id = module.declare_function(&from, params.clone(), ret, true);
         let f = module.function_mut(id);
         let block = f.new_block();
         f.switch_to_block(block);
-        let args: Vec<(QbeType, QbeValue)> = params
-            .iter()
-            .enumerate()
-            .map(|(i, (_, t))| (*t, QbeValue::Param(i as u32)))
-            .collect();
-        let result = f.emit_call(&to, ret, &args);
-        f.ret(result);
+        let p = |i: usize| QbeValue::Param(i as u32);
+        match method.special {
+            Some(SpecialAllocatorMethod::Alloc) => {
+                let size = p(0);
+                let align = p(1);
+                let small = f.emit_bin("culel", QbeType::Ptr, align.clone(), QbeValue::Int(16));
+                let small_b = f.new_block();
+                let large_b = f.new_block();
+                f.jnz(small, small_b, large_b);
+                f.switch_to_block(small_b);
+                let ptr = f.emit_call(
+                    "malloc",
+                    Some(QbeType::Ptr),
+                    &[(QbeType::Ptr, size.clone())],
+                );
+                f.ret(ptr);
+                f.switch_to_block(large_b);
+                let slot = f.emit_alloc(8, 8);
+                f.emit_void("storel", QbeValue::Int(0), slot.clone());
+                let r = f
+                    .emit_call(
+                        "posix_memalign",
+                        Some(QbeType::I32),
+                        &[
+                            (QbeType::Ptr, slot.clone()),
+                            (QbeType::Ptr, align),
+                            (QbeType::Ptr, size),
+                        ],
+                    )
+                    .unwrap();
+                let ok = f.emit_bin("ceqw", QbeType::I32, r, QbeValue::Int(0));
+                let ok_b = f.new_block();
+                let fail_b = f.new_block();
+                f.jnz(ok, ok_b, fail_b);
+                f.switch_to_block(ok_b);
+                let ptr = f.emit_un("loadl", QbeType::Ptr, slot);
+                f.ret(Some(ptr));
+                f.switch_to_block(fail_b);
+                f.ret(Some(QbeValue::Int(0)));
+            }
+            Some(SpecialAllocatorMethod::Dealloc) => {
+                f.emit_call("free", None, &[(QbeType::Ptr, p(0))]);
+                f.ret(None);
+            }
+            Some(SpecialAllocatorMethod::Realloc) => {
+                let ptr = f.emit_call(
+                    "realloc",
+                    Some(QbeType::Ptr),
+                    &[(QbeType::Ptr, p(0)), (QbeType::Ptr, p(3))],
+                );
+                f.ret(ptr);
+            }
+            Some(SpecialAllocatorMethod::AllocZeroed) => {
+                let ptr = f.emit_call(
+                    "calloc",
+                    Some(QbeType::Ptr),
+                    &[(QbeType::Ptr, QbeValue::Int(1)), (QbeType::Ptr, p(0))],
+                );
+                f.ret(ptr);
+            }
+            None => tcx
+                .sess
+                .dcx()
+                .fatal("qbe-mbt: non-special allocator method is not supported"),
+        }
     }
 
     let name = mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE);
