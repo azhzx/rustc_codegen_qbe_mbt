@@ -6305,6 +6305,26 @@ fn align_up(value: u64, align: u64) -> u64 {
 }
 
 /// Codegen one monomorphized function into the module.
+pub fn codegen_trap_stub<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cx: &mut CodegenCx<'tcx>,
+    instance: Instance<'tcx>,
+) {
+    let symbol = tcx.symbol_name(instance).name.to_string();
+    if cx.module.contains_function(&symbol) {
+        return;
+    }
+    let fn_abi = crate::common::fn_abi_of_instance(tcx, instance);
+    let sig = crate::abi::signature(tcx, fn_abi);
+    let id = cx
+        .module
+        .declare_function(&symbol, sig.params.clone(), sig.ret, true);
+    let f = cx.module.function_mut(id);
+    let b = f.new_block();
+    f.switch_to_block(b);
+    f.emit_void0("hlt");
+}
+
 pub fn codegen_entry_wrapper<'tcx>(
     tcx: TyCtxt<'tcx>,
     cx: &mut CodegenCx<'tcx>,
