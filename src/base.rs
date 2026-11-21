@@ -6394,6 +6394,36 @@ pub fn codegen_entry_wrapper<'tcx>(
 
 pub fn codegen_fn<'tcx>(cx: &mut CodegenCx<'tcx>, instance: Instance<'tcx>) {
     let tcx = cx.tcx;
+    let mir = tcx.instance_mir(instance.def);
+    codegen_fn_with_mir(cx, instance, mir);
+}
+
+/// Lower a function that rustc did not put in the mono-item list using the
+/// unoptimized MIR. Used for vtable/data references whose optimized_mir query
+/// is not available in this instance context.
+pub fn codegen_fn_unoptimized<'tcx>(cx: &mut CodegenCx<'tcx>, instance: Instance<'tcx>) {
+    let tcx = cx.tcx;
+    let def_id = instance.def_id().expect_local();
+    let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tcx.mir_drops_elaborated_and_const_checked(def_id)
+            .borrow()
+            .clone()
+    }));
+    let mir: &'tcx mir::Body<'tcx> = match body {
+        Ok(body) => Box::leak(Box::new(body)),
+        // The body was already stolen by optimized_mir; the cached query
+        // result is still usable.
+        Err(_) => tcx.optimized_mir(def_id),
+    };
+    codegen_fn_with_mir(cx, instance, mir);
+}
+
+pub fn codegen_fn_with_mir<'tcx>(
+    cx: &mut CodegenCx<'tcx>,
+    instance: Instance<'tcx>,
+    mir: &'tcx mir::Body<'tcx>,
+) {
+    let tcx = cx.tcx;
     match instance.def {
         ty::InstanceKind::Item(_) => {}
         // Compiler-generated shims (drop glue, closure shims, fn-pointer
@@ -6405,7 +6435,6 @@ pub fn codegen_fn<'tcx>(cx: &mut CodegenCx<'tcx>, instance: Instance<'tcx>) {
             .dcx()
             .fatal(format!("qbe-mbt: unsupported instance kind {other:?} (M3)")),
     }
-    let mir = tcx.instance_mir(instance.def);
     let symbol = tcx.symbol_name(instance).name.to_string();
     let fn_abi = common::fn_abi_of_instance(tcx, instance);
     let sig = abi::signature(tcx, fn_abi);
