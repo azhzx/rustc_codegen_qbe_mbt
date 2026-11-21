@@ -128,12 +128,9 @@ pub(crate) fn scalar_to_qbe_type(tcx: TyCtxt<'_>, scalar: Scalar) -> QbeType {
             Integer::I16 => QbeType::I16,
             Integer::I32 => QbeType::I32,
             Integer::I64 => QbeType::I64,
-            // FIXME(qbe-mbt): i128 needs a two-register representation
-            // (pair of l values); tracked for M2.
-            Integer::I128 => tcx
-                .sess
-                .dcx()
-                .fatal("qbe-mbt: i128 scalars are not implemented yet (M2)"),
+            // i128 is represented as two l values in memory; QbeType::I128 is
+            // a marker, never used to emit a single-class instruction.
+            Integer::I128 => QbeType::I128,
         },
         Primitive::Float(float) => match float {
             Float::F32 => QbeType::F32,

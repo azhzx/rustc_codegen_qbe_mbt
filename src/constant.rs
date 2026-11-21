@@ -91,10 +91,16 @@ impl ConstantCx {
         ty: Ty<'tcx>,
         predicates: &'tcx ty::List<ty::PolyExistentialPredicate<'tcx>>,
     ) -> String {
-        let trait_ref = predicates.iter().find_map(|pred| match pred.skip_binder() {
-            ty::ExistentialPredicate::Trait(trait_ref) => Some(trait_ref),
-            _ => None,
-        });
+        let trait_ref = predicates
+            .iter()
+            .find_map(|pred| match pred.skip_binder() {
+                ty::ExistentialPredicate::Trait(_) => Some(pred.map_bound(|pred| match pred {
+                    ty::ExistentialPredicate::Trait(trait_ref) => trait_ref,
+                    _ => unreachable!(),
+                })),
+                _ => None,
+            })
+            .map(|binder| tcx.instantiate_bound_regions_with_erased(binder));
         let alloc_id = tcx.vtable_allocation((ty, trait_ref));
         self.add_alloc(alloc_id)
     }
@@ -145,18 +151,10 @@ impl ConstantCx {
                     self.render_alloc(tcx, &symbol, alloc.inner(), false)
                 }
                 TodoItem::Static(def_id) => {
-                    if tcx
-                        .codegen_fn_attrs(def_id)
-                        .flags
-                        .contains(CodegenFnAttrFlags::THREAD_LOCAL)
-                    {
-                        // FIXME(qbe-mbt): thread-local data needs the QBE thread
-                        // directive plus Mach-O TLS relocations (M4).
-                        tcx.sess.dcx().fatal(format!(
-                            "qbe-mbt: thread-local static {:?} is not implemented yet (M4)",
-                            tcx.def_path_str(def_id)
-                        ));
-                    }
+                    // FIXME(qbe-mbt): thread-local data needs the QBE thread
+                    // directive plus Mach-O TLS relocations (M4). Until then
+                    // the storage is emitted as an ordinary global, matching the
+                    // ThreadLocalRef fallback (single-threaded only).
                     let alloc = tcx.eval_static_initializer(def_id).unwrap();
                     let symbol = self.static_symbol(tcx, def_id);
                     self.render_alloc(tcx, &symbol, alloc.inner(), true)

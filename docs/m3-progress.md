@@ -1,54 +1,103 @@
-# M3 progress: building core with the QBE backend
+# M3 progress: self-hosted standard library
 
-This file records the current standard-library bring-up attempt, the
-workarounds in use, and the exact blocker.
+This file records the standard-library bring-up state, the workarounds in use,
+and the next blockers. It is updated whenever the furthest-reached crate
+changes.
 
-## Command
+## Current state (nightly-2026-11-20, aarch64-apple-darwin)
+
+- core: builds successfully with this backend.
+- core+alloc: builds successfully with this backend.
+- std: builds up to the first unsupported intrinsic (catch_unwind after the
+  latest run). SIMD arguments/returns use the indirect fallback described
+  below; tokenizer/deps compile.
+- A trivial no_std+alloc crate builds against the self-hosted core/alloc.
+- tests/run-pass has a dedicated 128-bit regression test (09_i128.rs).
+
+## Commands
+
+core/alloc:
 
     cd /tmp/qbe_m3/coretest
-    RUSTC=/path/to/dist/rustc-qbe QBE_REAL_RUSTC=$(rustup which --toolchain nightly-2026-11-20 rustc) QBE_MBT_BACKEND=/path/to/target/debug/librustc_codegen_qbe_mbt.dylib QBE_MBT_SKIP_HOST_TOOLS=1 RUSTFLAGS='-Cpanic=abort -Cdebug-assertions=off -Coverflow-checks=off -Ccodegen-units=1' cargo +nightly-2026-11-20 build -Zbuild-std=core --target aarch64-apple-darwin
+    RUSTC=/path/to/dist/rustc-qbe \
+    QBE_REAL_RUSTC=$(rustup which --toolchain nightly-2026-11-20 rustc) \
+    QBE_MBT_BACKEND=/path/to/target/debug/librustc_codegen_qbe_mbt.dylib \
+    QBE_MBT_SKIP_HOST_TOOLS=1 \
+    RUSTFLAGS='-Cpanic=abort -Cdebug-assertions=off -Coverflow-checks=off -Ccodegen-units=1' \
+    cargo +nightly-2026-11-20 build -Zbuild-std=core,alloc --target aarch64-apple-darwin
 
-The crate is a trivial no_std rlib.
+std:
 
-## Workarounds
+    cd /tmp/qbe_m3/stdtest
+    RUSTC=/path/to/dist/rustc-qbe \
+    QBE_REAL_RUSTC=$(rustup which --toolchain nightly-2026-11-20 rustc) \
+    QBE_MBT_BACKEND=/path/to/target/debug/librustc_codegen_qbe_mbt.dylib \
+    QBE_MBT_SKIP_HOST_TOOLS=1 QBE_MBT_SKIP_DEPS=1 \
+    RUSTFLAGS='-Cpanic=abort -Cdebug-assertions=off -Coverflow-checks=off -Ccodegen-units=1' \
+    cargo +nightly-2026-11-20 build -Zbuild-std --target aarch64-apple-darwin
 
-- Build scripts, proc macros and compiler_builtins are compiled by the real
-  rustc (LLVM) instead of this backend. The wrapper skips the backend when
-  QBE_MBT_SKIP_HOST_TOOLS=1 is set and the crate is build_script_build,
-  build_script_main, compiler_builtins or a proc-macro. compiler_builtins is
-  skipped only because its Rust source uses i128 heavily; its ABI is C-like,
-  so an LLVM-built copy is usable by core.
-- Compilation uses panic=abort and disables debug assertions/overflow checks
-  for speed of iteration (checked arithmetic itself does work now).
+## Workarounds (all visible in the wrapper)
 
-## What had to be implemented to get here
+- Build scripts, proc macros and compiler_builtins are compiled by LLVM
+  (QBE_MBT_SKIP_HOST_TOOLS=1). compiler_builtins is skipped because its Rust
+  source is i128-heavy; its ABI is C-like.
+- With QBE_MBT_SKIP_DEPS=1, third-party sysroot dependencies (libc, memchr,
+  hashbrown, std_detect, object, gimli, miniz_oxide, addr2line, rustc-demangle,
+  adler2, cfg-if, rustc-literal-escaper, rustc-std-workspace-*, proc_macro)
+  are compiled by LLVM. core, alloc, std, panic_abort, panic_unwind and user
+  crates still use this backend. This is a bring-up workaround, not the final
+  sysroot.
+- SIMD values (e.g. Simd<i8, 16>) use the memory/indirect ABI fallback because
+  QBE has no vector registers; this is not the platform ABI.
+- Thread-local statics are emitted as ordinary globals (single-threaded
+  semantics). The real Mach-O TLS sections/relocations are not ported to the
+  direct object writer yet; see docs/limitations.md.
 
-Starting from M1/M2, core compilation forced: monomorphizing local types and
-constants from the generic MIR body, allocator shims, drop glue, checked
-arithmetic, direct and niche enum discriminants, enum variant construction,
-statics/data/relocations/vtables, pair values and hidden-pointer pair returns,
-slice and trait-object unsizing, track_caller, RustCall argument flattening,
-C ABI Cast arguments and single-register Cast returns, array repeat, nested
-aggregate constants, fat-to-thin pointer casts, and generic MIR fixes.
+## Implemented for the self-hosted core/alloc
 
-## Current blocker
+Starting from M1/M2, core and alloc forced:
 
-    error: qbe-mbt: i128 scalars are not implemented yet (M2)
+- i128/u128: memory representation (pointer to 16 bytes), Rust-ABI indirect
+  arguments and sret returns, add/sub/neg/not/and/or/xor/shifts/mul,
+  comparisons, casts, signed/unsigned software divmod, checked arithmetic
+  (add/sub/mul overflow flags), [u8;16] transmutes, niche/direct i128 enum
+  tags, and Option<i128>-style ScalarPairs passed by reference.
+- monomorphizing local types and constants from generic MIR bodies, including
+  projections;
+- allocator shims (__rust_alloc, __rust_dealloc, __rust_realloc,
+  __rust_alloc_zeroed, no-alloc-shim marker);
+- drop glue (including dyn Trait fat-pointer arguments and Box unsizing);
+- direct/niche enum discriminants, SetDiscriminant, variant layout offsets,
+  uninhabited enums;
+- statics/data/relocations/vtables, nested aggregate constants, array repeats,
+  pair constants, float bit-pattern constants;
+- &str, slices, str, DST-struct size_of_val, PtrMetadata and subslice
+  projections with metadata;
+- slice/str/struct smart-pointer unsizing, trait-object upcasting via
+  supertrait_vtable_slot, instantiated bound regions in vtable allocations;
+- track_caller, RustCall argument flattening and closure-shim argument
+  repacking, virtual (dyn Trait) calls including RustCall (Fn/FnMut) calls;
+- C ABI Cast arguments and single-register Cast returns;
+- a first batch of intrinsic lowering: size_of_val/align_of_val,
+  vtable_size/vtable_align, ptr_metadata, copy/copy_nonoverlapping,
+  write_bytes, typed_swap_nonoverlapping, volatile_load/store,
+  select/select_unpredictable, black_box, likely/unlikely,
+  abort/unreachable, assume and the validity assertions.
 
-QBE has no 128-bit scalar class. Supporting i128/u128 requires either a
-two-register/memory value representation throughout the backend (operands,
-places, arithmetic, shifts, comparisons, ABI) or lowering 128-bit operations to
-runtime calls with a non-standard convention. core contains unconditional
-u128/i128 implementations, so this is unavoidable for a self-hosted core.
+## Next blockers
 
-## Next steps
+1. catch_unwind intrinsic lowering (needed with panic=abort: call the closure
+   and build Ok, or prove the call is dead).
+2. Remaining std intrinsics: atomics, ctlz/cttz/ctpop/bswap, saturating
+   arithmetic, fshl/fshr, float classification, compare_bytes,
+   ptr_offset_from*, SIMD intrinsics.
+3. TLS: real __thread_vars/__thread_data emission plus TLVP relocations in
+   qbe.mbt's object writer; currently single-threaded globals.
+4. SIMD lowering (scalarization or vector support) and the real vector ABI.
+5. Panic formatting/unwinding paths (currently traps/hlt and panic=abort only).
+6. Sysroot installer + cargo-qbe integration + a std smoke test.
 
-1. Represent i128/u128 as two l values in memory (locals are already memory),
-   with dedicated rvalue lowering for constants, arithmetic, shifts,
-   comparisons, casts and ABI (x0/x1 for C ABI calls, hidden pointer for Rust
-   ABI self-consistency).
-2. Re-run the core build; then handle atomics, thread-locals, SIMD types and
-   the remaining intrinsics that core instantiates.
-3. Build core+alloc, install a sysroot, and teach cargo-qbe to use it.
-4. Only then attempt std; std additionally needs TLS, atomics, panic
-   formatting and platform libc calls.
+## History
+
+The previous blocker recorded here was i128 lowering. It is now implemented
+and covered by tests/run-pass/09_i128.rs; core and alloc compile.

@@ -49,18 +49,48 @@ pub(crate) fn arg_mode<'tcx>(
     match arg.mode {
         PassMode::Ignore => QbeArgMode::Ignore,
         PassMode::Direct(_) => match common::layout_scalar(arg.layout) {
+            _ if matches!(
+                arg.layout.backend_repr,
+                rustc_abi::BackendRepr::SimdVector { .. }
+            ) =>
+            {
+                // QBE has no SIMD registers. SIMD values are passed by
+                // reference under our Rust-ABI convention (M3 workaround; not
+                // the platform C ABI).
+                QbeArgMode::Indirect
+            }
+            Some(scalar)
+                if matches!(
+                    scalar.primitive(),
+                    rustc_abi::Primitive::Int(rustc_abi::Integer::I128, _)
+                ) =>
+            {
+                // i128 is passed as a pointer to a 16-byte temporary under our
+                // Rust-ABI convention (see docs/limitations.md); this is not
+                // the platform C ABI.
+                QbeArgMode::Indirect
+            }
             Some(scalar) => QbeArgMode::Direct(common::scalar_to_qbe_type(tcx, scalar)),
-            None => tcx
-                .sess
-                .dcx()
-                .fatal("qbe-mbt: Direct ArgAbi without a scalar layout"),
+            None => tcx.sess.dcx().fatal(format!(
+                "qbe-mbt: Direct ArgAbi without a scalar layout in crate {}: {:?}",
+                tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE),
+                arg.layout
+            )),
         },
         PassMode::Pair(_, _) => match common::layout_scalar_pair(arg.layout) {
-            Some((a, b, off)) => QbeArgMode::Pair(
-                common::scalar_to_qbe_type(tcx, a),
-                common::scalar_to_qbe_type(tcx, b),
-                off,
-            ),
+            Some((a, b, off)) => {
+                let a_ty = common::scalar_to_qbe_type(tcx, a);
+                let b_ty = common::scalar_to_qbe_type(tcx, b);
+                if a_ty == crate::module::QbeType::I128 || b_ty == crate::module::QbeType::I128 {
+                    // A ScalarPair with 128-bit components is passed by
+                    // reference under our Rust-ABI convention (QBE has no
+                    // multi-register values). This is deeper than 16 bytes and
+                    // therefore not the platform C ABI either.
+                    QbeArgMode::Indirect
+                } else {
+                    QbeArgMode::Pair(a_ty, b_ty, off)
+                }
+            }
             None => tcx
                 .sess
                 .dcx()
@@ -155,6 +185,21 @@ pub(crate) fn ret_mode<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) 
     match fn_abi.ret.mode {
         PassMode::Ignore => None,
         PassMode::Direct(_) => match common::layout_scalar(fn_abi.ret.layout) {
+            _ if matches!(
+                fn_abi.ret.layout.backend_repr,
+                rustc_abi::BackendRepr::SimdVector { .. }
+            ) =>
+            {
+                None
+            }
+            Some(scalar)
+                if matches!(
+                    scalar.primitive(),
+                    rustc_abi::Primitive::Int(rustc_abi::Integer::I128, _)
+                ) =>
+            {
+                None
+            }
             Some(scalar) => Some(common::scalar_to_qbe_type(tcx, scalar)),
             None => tcx
                 .sess
@@ -181,6 +226,19 @@ pub(crate) fn ret_mode<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) 
 
 /// Whether the return value is passed through a hidden pointer.
 pub(crate) fn ret_is_indirect<'tcx>(fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
+    if let PassMode::Direct(_) = fn_abi.ret.mode
+        && (matches!(
+            fn_abi.ret.layout.backend_repr,
+            rustc_abi::BackendRepr::SimdVector { .. }
+        ) || common::layout_scalar(fn_abi.ret.layout).is_some_and(|scalar| {
+            matches!(
+                scalar.primitive(),
+                rustc_abi::Primitive::Int(rustc_abi::Integer::I128, _)
+            )
+        }))
+    {
+        return true;
+    }
     matches!(
         fn_abi.ret.mode,
         PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } | PassMode::Pair(_, _)

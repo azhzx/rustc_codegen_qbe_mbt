@@ -47,17 +47,48 @@ fn main() -> ExitCode {
     // standard library. They must not use this backend (there is no self-hosted
     // sysroot yet); cargo already builds them for the host.
     let mut is_host_tool = false;
+    let mut is_dep = false;
+    let dep_denylist = [
+        "libc",
+        "memchr",
+        "object",
+        "rustc-demangle",
+        "adler2",
+        "cfg-if",
+        "rustc-literal-escaper",
+        "rustc-std-workspace-core",
+        "rustc-std-workspace-alloc",
+        "rustc-std-workspace-std",
+        "hashbrown",
+        "std_detect",
+        "gimli",
+        "miniz_oxide",
+        "addr2line",
+        "proc_macro",
+    ];
     for window in args.windows(2) {
-        if window[0] == "--crate-name"
-            && (window[1] == "build_script_build"
-                || window[1] == "build_script_main"
-                || window[1] == "compiler_builtins")
-        {
-            is_host_tool = true;
+        if window[0] == "--crate-name" {
+            let name = window[1].to_string_lossy();
+            if name == "build_script_build"
+                || name == "build_script_main"
+                || name == "compiler_builtins"
+            {
+                is_host_tool = true;
+            }
+            if dep_denylist.contains(&name.as_ref()) {
+                is_dep = true;
+            }
         }
         if window[0] == "--crate-type" && window[1].to_string_lossy().contains("proc-macro") {
             is_host_tool = true;
         }
+    }
+    if is_dep && env::var_os("QBE_MBT_SKIP_DEPS").is_some() {
+        // FIXME(qbe-mbt): third-party sysroot dependencies (libc, memchr, ...)
+        // are currently built by LLVM because they use SIMD / inline assembly
+        // or trigger rustc bugs under this backend. std itself still uses the
+        // QBE backend. See docs/m3-progress.md.
+        is_host_tool = true;
     }
     if !(is_host_tool && env::var_os("QBE_MBT_SKIP_HOST_TOOLS").is_some()) {
         args.push(OsString::from(format!(

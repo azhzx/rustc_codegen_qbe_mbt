@@ -20,8 +20,8 @@ Only aarch64-apple-darwin is supported today.
 | M1 | Scalar Rust: ints/floats, arithmetic, casts, comparisons, branches, switch, calls, recursion, no_std staticlibs | done |
 | M2 | Aggregates by value, arrays, blits, indirect arguments, sret convention | done |
 | M2 | Statics/data/vtables, drops, checked arithmetic, enums, ScalarPair values (&str/slices/tuples), unsizing | done |
-| M2 | Panic messages/unwinding, i128/u128, SIMD, atomics, TLS | partial |
-| M3 | Self-hosted sysroot (build-std), core/alloc/std | blocked at i128; see docs/m3-progress.md |
+| M2 | Panic messages/unwinding, i128/u128, SIMD, atomics, TLS | i128 done; panic/SIMD/atomics/TLS partial |
+| M3 | Self-hosted sysroot (build-std), core/alloc/std | core+alloc build; std blocked at catch_unwind; see docs/m3-progress.md |
 | M4 | Weak/linkonce linkage, TLS, atomics, extern C aggregates (QBE :type), inline asm | todo |
 | M5 | Full build_system, CI matrix, docs, optional JIT | partial (y.sh, wrappers, CI, docs) |
 
@@ -30,23 +30,24 @@ linked from C, covering integer/float arithmetic, casts, comparisons, loops,
 switch, recursion, direct and indirect calls, structs/tuples passed and
 returned by value (Rust ABI), arrays, &str/slices, statics with relocations,
 function pointers, destructors, enums (including niche-encoded Option<&T>),
-checked arithmetic, and trait-object vtables. Eight run-pass tests cover these
-areas. See tests/run-pass.
+checked arithmetic, i128/u128, closures and trait-object vtables. Nine run-pass
+tests cover these areas. See tests/run-pass.
 
-What does not work yet: standard library programs (there is no self-hosted
-sysroot; core compilation currently stops at i128), panic messages (assert
-failures trap), i128/f16/f128, unwinding, atomics, TLS, SIMD, inline assembly,
-debug info, LTO, weak linkage and closure shims. Every unsupported path either
-reports a fatal diagnostic or carries a FIXME comment; see
+What does not work yet: standard library programs (core and alloc build, but
+std stops at catch_unwind), panic messages (assert failures trap), f16/f128,
+unwinding, real TLS (currently single-threaded globals), atomics, SIMD
+lowering, inline assembly, debug info, LTO and weak linkage. Every unsupported
+path either reports a fatal diagnostic or carries a FIXME comment; see
 docs/limitations.md and docs/m3-progress.md.
 
 ## Standard library bring-up (M3, in progress)
 
-src/rustc-qbe.rs can drive a -Zbuild-std=core build. Set
+src/rustc-qbe.rs can drive -Zbuild-std=core,alloc and -Zbuild-std builds. Set
 QBE_MBT_SKIP_HOST_TOOLS=1 so build scripts, proc macros and compiler_builtins
-are compiled by the real compiler (LLVM) while core itself uses this backend.
-The current build reaches core's first i128 operation and stops; the full
-command and the list of fixed blockers are in docs/m3-progress.md.
+are compiled by the real compiler (LLVM) while core/alloc/std use this backend.
+For std bring-up, QBE_MBT_SKIP_DEPS=1 additionally builds third-party sysroot
+dependencies with LLVM. core and alloc now build; std reaches catch_unwind. The
+full commands and the list of fixed blockers are in docs/m3-progress.md.
 
 ## Requirements
 

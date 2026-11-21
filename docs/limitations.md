@@ -9,13 +9,13 @@ use.
 
 - M0: done.
 - M1: done (scalar Rust, control flow, calls).
-- M2: substantially done. Statics/data/relocations, vtables, drops, checked
-  arithmetic, enums (direct tags and niches), pair values (&str/slices/tuples),
-  aggregate construction/copies/repeats, function pointer constants, unsizing
-  to slices and trait objects, single-register C ABI casts, track_caller.
-- M3: in progress and blocked. A core build reaches the i128 lowering and stops
-  there; see docs/m3-progress.md.
-- M4/M5: linkonce/weak linkage, TLS, atomics, SIMD, full C aggregate ABI
+- M2: done. Statics/data/relocations, vtables, drops, checked arithmetic,
+  enums (direct tags and niches), pair values (&str/slices/tuples), aggregate
+  construction/copies/repeats, function pointer constants, unsizing to slices
+  and trait objects, single-register C ABI casts, track_caller.
+- M3: in progress. Self-hosted core and alloc build and a 128-bit regression
+  test passes; std builds up to catch_unwind. See docs/m3-progress.md.
+- M4/M5: linkonce/weak linkage, real TLS, atomics, SIMD, full C aggregate ABI
   (:type), inline asm, debug info, sysroot tooling and the cg_clif-style
   build_system are not done.
 
@@ -38,8 +38,13 @@ use.
 - ScalarPair returns for extern "C" are rejected (see above).
 - RustCall (closure) calls are flattened: the packed tuple is expanded into its
   fields and the closure environment is passed as the first argument. Closure
-  shims themselves are not codegened (they are compiler-generated shims), so
-  user code with closures is expected to fail at link time. This is M3/M4.
+  shims are codegened and repack the ABI fields into the MIR tuple local.
+  Virtual (dyn Trait) calls are supported, including Fn/FnMut RustCall calls.
+- i128/u128 use a private memory representation (pointer to 16 bytes) and
+  indirect/sret Rust-ABI passing. This is self-consistent but not LLVM's Rust
+  ABI, so self-hosted and LLVM-built crates cannot exchange i128 values.
+- SIMD values (BackendRepr::SimdVector) use the same indirect memory fallback
+  because QBE has no vector registers; the platform vector ABI is not matched.
 - Rust ABI env parameters, varargs, and C variadics are not implemented.
 - Arg attribute extension (zext/sext) is not applied; this matters for extern C
   small integer arguments in unusual signatures.
@@ -57,10 +62,16 @@ track_caller.
 
 Still missing or partial:
 
-- i128/u128 scalars, constants, arithmetic and ABI. This is the current M3
-  blocker (core uses 128-bit integer code unconditionally).
-- f16/f16b/f128 and SIMD/vector types (QBE has no such scalar classes).
-- Atomics (core::sync::atomic intrinsics) and thread-local storage.
+- f16/f16b/f128 and SIMD/vector types (QBE has no such scalar classes). SIMD
+  values are passed/returned indirectly and are not element-wise lowered.
+- Atomics (core::sync::atomic intrinsics) are not lowered yet.
+- Thread-local storage: ThreadLocalRef and thread-local statics are lowered to
+  ordinary globals, so programs are only correct single-threaded. The Mach-O
+  __thread_vars/__thread_data sections and TLVP relocations are not ported to
+  qbe.mbt's direct object writer.
+- Intrinsics not yet lowered: catch_unwind, atomics, ctlz/cttz/ctpop/bswap,
+  saturating arithmetic, fshl/fshr, float classification, compare_bytes,
+  ptr_offset_from*, and the SIMD family.
 - Panic messages: Assert failures branch to hlt instead of calling
   panic_bounds_check / panic_const / panic. Unwinding is unsupported
   (panic=abort only). panic! with formatting needs statics, fat pointers and
@@ -86,7 +97,8 @@ Still missing or partial:
   visibility are not implemented; multiple crates instantiating the same
   generic can produce duplicate strong symbols (M4). Use
   -Ccodegen-units=1 as a workaround.
-- TLS statics are rejected (M4).
+- TLS statics are emitted as ordinary globals (single-threaded only; see the
+  MIR lowering section).
 - global_allocator is implemented: __rust_alloc/__rust_dealloc/
   __rust_realloc/__rust_alloc_zeroed wrappers call the __rdl_* defaults.
 - String/promoted data and vtable allocations are emitted with relocations.
@@ -105,13 +117,13 @@ Still missing or partial:
 
 ## Standard library / sysroot
 
-- No self-hosted sysroot is produced yet. docs/m3-progress.md records the
-  current attempt: core compilation with -Zbuild-std=core gets as far as i128,
-  and compiler_builtins is currently built by LLVM (with
-  QBE_MBT_SKIP_HOST_TOOLS=1) because our backend cannot lower its i128 code.
-- Build scripts and proc macros are compiled by the real compiler, not this
-  backend (the wrapper detects build_script_build/build_script_main/
-  compiler_builtins/proc-macro invocations).
+- No installable self-hosted sysroot yet. docs/m3-progress.md records the
+  current state: core and alloc build with -Zbuild-std=core,alloc; std builds
+  up to catch_unwind.
+- Build scripts, proc macros and compiler_builtins are compiled by LLVM
+  (QBE_MBT_SKIP_HOST_TOOLS=1). With QBE_MBT_SKIP_DEPS=1, third-party sysroot
+  dependencies (libc, memchr, hashbrown, std_detect, object, gimli,
+  miniz_oxide, addr2line, ...) are also LLVM-built during std bring-up.
 - No sysroot installation, no -Zbuild-std automation in y.sh, no
   cargo-qbe sysroot RUSTFLAGS injection.
 
@@ -128,4 +140,4 @@ Still missing or partial:
   ported yet (M5).
 - CI is a single macOS arm64 job (build + FFI tests + tests/run-pass).
 - tests/run-pass covers arithmetic, aggregates, scalar edge cases, statics,
-  drops, enums, pair values and checked arithmetic.
+  drops, enums, pair values, checked arithmetic and i128/u128.

@@ -129,13 +129,15 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         self.add_off(self.frame.clone(), off)
     }
 
-    fn place_addr(&mut self, place: Place<'tcx>) -> (QbeValue, Ty<'tcx>) {
+    fn place_parts(&mut self, place: Place<'tcx>) -> (QbeValue, Ty<'tcx>, Option<QbeValue>) {
         let mut addr = self.local_addr(place.local);
         let mut ty = self.local_types[place.local.index()];
+        let mut meta: Option<QbeValue> = None;
         let mut variant_idx: Option<VariantIdx> = None;
         for proj in place.projection.iter() {
             match proj {
                 mir::ProjectionElem::Deref => {
+                    variant_idx = None;
                     let pointee = match ty.kind() {
                         ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => *inner,
                         other => self.fatal(format!(
@@ -144,15 +146,20 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     };
                     if self.layout_of(pointee).is_sized() {
                         addr = self.load_scalar(addr, ty);
+                        meta = None;
                     } else {
                         // Fat pointer: the data pointer is the first word; the
-                        // metadata (length or vtable) is accessed separately.
-                        addr = self.f.emit_un("loadl", QbeType::Ptr, addr);
+                        // metadata (length or vtable) is the second word.
+                        let data = self.f.emit_un("loadl", QbeType::Ptr, addr.clone());
+                        let meta_addr = self.add_off(addr, 8);
+                        let m = self.load_typed(meta_addr, QbeType::Ptr);
+                        addr = data;
+                        meta = Some(m);
                     }
-                    ty = pointee;
+                    ty = self.monomorphize(pointee);
                 }
                 mir::ProjectionElem::Field(field, field_ty) => {
-                    let layout = self.layout_of(ty);
+                    let layout = self.layout_of(self.monomorphize(ty));
                     let layout = match variant_idx {
                         Some(variant) => layout.for_variant(
                             &crate::common::FullyMonomorphizedLayoutCx(self.tcx),
@@ -162,10 +169,15 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     };
                     let off = layout.fields.offset(field.index()).bytes();
                     addr = self.add_off(addr, off);
+                    let field_ty = self.monomorphize(field_ty);
+                    if self.layout_of(field_ty).is_sized() {
+                        meta = None;
+                    }
                     ty = field_ty;
+                    variant_idx = None;
                 }
                 mir::ProjectionElem::Index(index_local) => {
-                    let elem_ty = match ty.builtin_index() {
+                    let elem_ty = match self.monomorphize(ty).builtin_index() {
                         Some(t) => t,
                         None => {
                             // FIXME(qbe-mbt): slice indexing needs the length
@@ -188,13 +200,14 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     );
                     addr = self.f.emit_bin("add", QbeType::Ptr, addr, size);
                     ty = elem_ty;
+                    meta = None;
                 }
                 mir::ProjectionElem::ConstantIndex {
                     offset,
                     min_length,
                     from_end,
                 } => {
-                    let elem_ty = match ty.builtin_index() {
+                    let elem_ty = match self.monomorphize(ty).builtin_index() {
                         Some(t) => t,
                         None => self.fatal("qbe-mbt: ConstantIndex on a non-array type"),
                     };
@@ -206,20 +219,60 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     };
                     addr = self.add_off(addr, index * elem_size);
                     ty = elem_ty;
+                    meta = None;
                 }
                 mir::ProjectionElem::Downcast(_, variant) => {
                     variant_idx = Some(variant);
                 }
-                mir::ProjectionElem::Subslice { .. }
-                | mir::ProjectionElem::OpaqueCast(_)
-                | mir::ProjectionElem::UnwrapUnsafeBinder(_)
-                | mir::ProjectionElem::PhantomDeref => {
-                    // FIXME(qbe-mbt): DST/slice projections (M3).
-                    self.fatal("qbe-mbt: this place projection is not implemented yet (M3)");
+                mir::ProjectionElem::Subslice { from, to, from_end } => {
+                    let elem_ty = match self.monomorphize(ty).builtin_index() {
+                        Some(t) => t,
+                        None => self.fatal("qbe-mbt: Subslice on a non-slice type"),
+                    };
+                    let elem_size = self.layout_of(elem_ty).size.bytes();
+                    let start = from;
+                    addr = self.add_off(addr, start * elem_size);
+                    let end = if from_end {
+                        let len = match meta.clone() {
+                            Some(len) => len,
+                            None => match self.monomorphize(ty).kind() {
+                                ty::Array(_, len) => QbeValue::Int(
+                                    (*len).try_to_target_usize(self.tcx).unwrap_or_else(|| {
+                                        self.fatal("qbe-mbt: array length is not a usize")
+                                    }) as i64,
+                                ),
+                                _ => self.fatal("qbe-mbt: Subslice from a slice without metadata"),
+                            },
+                        };
+                        self.f
+                            .emit_bin("sub", QbeType::I64, len, QbeValue::Int(to as i64))
+                    } else {
+                        QbeValue::Int(to as i64)
+                    };
+                    let len = self
+                        .f
+                        .emit_bin("sub", QbeType::I64, end, QbeValue::Int(from as i64));
+                    meta = Some(len);
+                    ty = Ty::new_slice(self.tcx, elem_ty);
+                }
+                mir::ProjectionElem::OpaqueCast(new_ty)
+                | mir::ProjectionElem::UnwrapUnsafeBinder(new_ty) => {
+                    ty = self.monomorphize(new_ty);
+                }
+                mir::ProjectionElem::PhantomDeref => {
+                    self.fatal(format!(
+                        "qbe-mbt: place projection {proj:?} on {ty} is not implemented yet (M3) in {}",
+                        self.tcx.def_path_str(self.instance.def_id())
+                    ));
                 }
             }
         }
-        (addr, self.monomorphize(ty))
+        (addr, self.monomorphize(ty), meta)
+    }
+
+    fn place_addr(&mut self, place: Place<'tcx>) -> (QbeValue, Ty<'tcx>) {
+        let (addr, ty, _meta) = self.place_parts(place);
+        (addr, ty)
     }
 
     fn load_op(&self, ty: QbeType, signed: bool) -> &'static str {
@@ -248,7 +301,10 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             QbeType::I64 | QbeType::Ptr => "loadl",
             QbeType::F32 => "loads",
             QbeType::F64 => "loadd",
-            QbeType::I128 => self.fatal("qbe-mbt: i128 loads are not implemented yet (M2)"),
+            QbeType::I128 => self.fatal(format!(
+                "qbe-mbt: i128 loads are not implemented yet (M2) in {}",
+                self.tcx.def_path_str(self.instance.def_id())
+            )),
         }
     }
 
@@ -272,7 +328,10 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             QbeType::I64 | QbeType::Ptr => "storel",
             QbeType::F32 => "stores",
             QbeType::F64 => "stored",
-            QbeType::I128 => self.fatal("qbe-mbt: i128 stores are not implemented yet (M2)"),
+            QbeType::I128 => self.fatal(format!(
+                "qbe-mbt: i128 stores are not implemented yet (M2) in {}",
+                self.tcx.def_path_str(self.instance.def_id())
+            )),
         };
         self.f.emit_void(op, val, addr);
     }
@@ -358,9 +417,9 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                             };
                             self.float_const(qbe_ty, bits)
                         }
-                        rustc_abi::Primitive::Pointer(_) => self.fatal(
-                            "qbe-mbt: pointer-valued scalar constants are not implemented yet (M2)",
-                        ),
+                        // A pointer without provenance (null, dangling, or an
+                        // integer-cast address) is just its bit pattern.
+                        rustc_abi::Primitive::Pointer(_) => QbeValue::Int(bits as u64 as i64),
                     }
                 }
                 rustc_middle::mir::interpret::Scalar::Ptr(ptr, _size) => {
@@ -468,7 +527,10 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             QbeType::I64 | QbeType::Ptr => "loadl",
             QbeType::F32 => "loads",
             QbeType::F64 => "loadd",
-            QbeType::I128 => unreachable!(),
+            QbeType::I128 => self.fatal(format!(
+                "qbe-mbt: load_typed(I128) reached in {}",
+                self.tcx.def_path_str(self.instance.def_id())
+            )),
         };
         self.f.emit_un(op, ty, addr)
     }
@@ -589,7 +651,112 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         // the rest of the MIR can treat every local uniformly as memory.
         let mut cursor = if sret { 1 } else { 0 };
         let requires_caller_location = instance.def.requires_caller_location(tcx);
-        let regular_args = fn_abi.args.len() - usize::from(requires_caller_location);
+        let rust_call_pack =
+            mir.arg_count == 2 && matches!(fx.local_types[2].kind(), ty::Tuple(_)) && {
+                let tys = match fx.local_types[2].kind() {
+                    ty::Tuple(tys) => *tys,
+                    _ => unreachable!(),
+                };
+                fn_abi.args.len() == 1 + tys.len() + usize::from(requires_caller_location)
+            };
+        if rust_call_pack {
+            // Closure shim: MIR keeps the packed argument tuple in local 2,
+            // while the RustCall ABI passes the environment plus the unpacked
+            // tuple fields. Repack them into the tuple local.
+            let env_local = Local::new(1);
+            let env_ty = fx.local_types[1];
+            match crate::abi::arg_mode(tcx, &fn_abi.args[0]) {
+                QbeArgMode::Ignore => {}
+                QbeArgMode::Direct(_t) => {
+                    let v = QbeValue::Param(cursor);
+                    cursor += 1;
+                    let addr = fx.local_addr(env_local);
+                    fx.store_scalar(addr, env_ty, v);
+                }
+                QbeArgMode::Indirect => {
+                    let v = QbeValue::Param(cursor);
+                    cursor += 1;
+                    fx.indirect_params.push((env_local, v));
+                }
+                QbeArgMode::Pair(a, b, b_off) => {
+                    let va = QbeValue::Param(cursor);
+                    let vb = QbeValue::Param(cursor + 1);
+                    cursor += 2;
+                    let addr = fx.local_addr(env_local);
+                    fx.store_typed(addr.clone(), a, va);
+                    let addr_b = fx.add_off(addr, b_off.bytes());
+                    fx.store_typed(addr_b, b, vb);
+                }
+                QbeArgMode::Cast {
+                    unit,
+                    unit_size,
+                    count,
+                    base_offset,
+                } => {
+                    let addr = fx.local_addr(env_local);
+                    for i in 0..count {
+                        let v = QbeValue::Param(cursor);
+                        cursor += 1;
+                        let off = base_offset + i as u64 * unit_size;
+                        let field_addr = fx.add_off(addr.clone(), off);
+                        fx.store_cast_reg(field_addr, unit, unit_size, v);
+                    }
+                }
+            }
+            let tuple_local = Local::new(2);
+            let tuple_ty = fx.local_types[2];
+            let tys = match tuple_ty.kind() {
+                ty::Tuple(tys) => *tys,
+                _ => unreachable!(),
+            };
+            let tuple_layout = fx.layout_of(tuple_ty);
+            let tuple_addr = fx.local_addr(tuple_local);
+            for (j, field_ty) in tys.iter().enumerate() {
+                let field_addr =
+                    fx.add_off(tuple_addr.clone(), tuple_layout.fields.offset(j).bytes());
+                match crate::abi::arg_mode(tcx, &fn_abi.args[1 + j]) {
+                    QbeArgMode::Ignore => {}
+                    QbeArgMode::Direct(t) => {
+                        let v = QbeValue::Param(cursor);
+                        cursor += 1;
+                        fx.store_typed(field_addr, t, v);
+                    }
+                    QbeArgMode::Pair(a, b, b_off) => {
+                        let va = QbeValue::Param(cursor);
+                        let vb = QbeValue::Param(cursor + 1);
+                        cursor += 2;
+                        fx.store_typed(field_addr.clone(), a, va);
+                        let addr_b = fx.add_off(field_addr, b_off.bytes());
+                        fx.store_typed(addr_b, b, vb);
+                    }
+                    QbeArgMode::Indirect => {
+                        let ptr = QbeValue::Param(cursor);
+                        cursor += 1;
+                        let size = fx.layout_of(field_ty).size.bytes();
+                        fx.copy_place(field_addr, ptr, size);
+                    }
+                    QbeArgMode::Cast {
+                        unit,
+                        unit_size,
+                        count,
+                        base_offset,
+                    } => {
+                        for i in 0..count {
+                            let v = QbeValue::Param(cursor);
+                            cursor += 1;
+                            let off = base_offset + i as u64 * unit_size;
+                            let addr = fx.add_off(field_addr.clone(), off);
+                            fx.store_cast_reg(addr, unit, unit_size, v);
+                        }
+                    }
+                }
+            }
+        }
+        let regular_args = if rust_call_pack {
+            0
+        } else {
+            fn_abi.args.len() - usize::from(requires_caller_location)
+        };
         for (i, arg) in fn_abi.args.iter().take(regular_args).enumerate() {
             let local = Local::new(1 + i);
             match crate::abi::arg_mode(tcx, arg) {
@@ -649,7 +816,10 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             QbeType::I64 | QbeType::Ptr => "storel",
             QbeType::F32 => "stores",
             QbeType::F64 => "stored",
-            QbeType::I128 => self.fatal("qbe-mbt: i128 stores are not implemented yet (M2)"),
+            QbeType::I128 => self.fatal(format!(
+                "qbe-mbt: i128 stores are not implemented yet (M2) in {}",
+                self.tcx.def_path_str(self.instance.def_id())
+            )),
         };
         self.f.emit_void(op, val, addr);
     }
@@ -671,10 +841,17 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     });
                 }
                 mir::ProjectionElem::Downcast(_, _) => {}
-                mir::ProjectionElem::Subslice { .. }
-                | mir::ProjectionElem::OpaqueCast(_)
-                | mir::ProjectionElem::UnwrapUnsafeBinder(_)
-                | mir::ProjectionElem::PhantomDeref => {
+                mir::ProjectionElem::Subslice { .. } => {
+                    let elem = ty
+                        .builtin_index()
+                        .unwrap_or_else(|| self.fatal("qbe-mbt: Subslice on a non-slice place"));
+                    ty = Ty::new_slice(self.tcx, elem);
+                }
+                mir::ProjectionElem::OpaqueCast(new_ty)
+                | mir::ProjectionElem::UnwrapUnsafeBinder(new_ty) => {
+                    ty = new_ty;
+                }
+                mir::ProjectionElem::PhantomDeref => {
                     self.fatal("qbe-mbt: unsupported projection in place_ty (M3)")
                 }
             }
@@ -702,7 +879,9 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 if self.layout_of(ty).is_zst() {
                     return;
                 }
-                if common::ty_scalar_qbe_type(self.tcx, ty).is_some() {
+                if self.is_i128_ty(ty) {
+                    self.codegen_i128_assign(place, rvalue, stmt.source_info.span);
+                } else if common::ty_scalar_qbe_type(self.tcx, ty).is_some() {
                     let val = self.codegen_rvalue(ty, rvalue, stmt.source_info.span);
                     self.write_place(place, val);
                 } else {
@@ -724,10 +903,40 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             } => {
                 self.codegen_set_discriminant(**place, *variant_index);
             }
-            mir::StatementKind::Intrinsic(_) => {
-                // FIXME(qbe-mbt): intrinsics (M2/M3).
-                self.fatal("qbe-mbt: intrinsic statements are not implemented yet (M2)");
-            }
+            mir::StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
+                mir::NonDivergingIntrinsic::Assume(_) => {}
+                mir::NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
+                    let dst_ty = self.operand_ty(&copy.dst);
+                    let pointee = match dst_ty.kind() {
+                        ty::RawPtr(pointee, _) => *pointee,
+                        other => self.fatal(format!(
+                            "qbe-mbt: CopyNonOverlapping destination is {other:?}"
+                        )),
+                    };
+                    let elem_size = self.layout_of(pointee).size.bytes();
+                    let dst = self.operand_scalar(&copy.dst);
+                    let src = self.operand_scalar(&copy.src);
+                    let count_ty = self.operand_ty(&copy.count);
+                    let count_qbe = self.qbe_type_of(count_ty);
+                    let count = self.operand_scalar(&copy.count);
+                    let count = cast::canon_to_l(self.f, count, count_qbe, false);
+                    let bytes = if elem_size != 1 {
+                        self.f
+                            .emit_bin("mul", QbeType::I64, count, QbeValue::Int(elem_size as i64))
+                    } else {
+                        count
+                    };
+                    self.f.emit_call(
+                        "memcpy",
+                        None,
+                        &[
+                            (QbeType::Ptr, dst),
+                            (QbeType::Ptr, src),
+                            (QbeType::I64, bytes),
+                        ],
+                    );
+                }
+            },
             other => {
                 self.fatal(format!("qbe-mbt: unsupported MIR statement {other:?} (M2)"));
             }
@@ -739,6 +948,875 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             return;
         }
         self.f.emit_blit(dst, src, size);
+    }
+
+    // ---- i128 lowering -------------------------------------------------
+    //
+    // QBE has no 128-bit scalar class. i128/u128 values are represented as a
+    // pointer to 16 bytes (two l words, little endian) under our Rust-ABI
+    // convention: by-value arguments are pointers, returns use the hidden
+    // result pointer. This is not the platform C ABI (see limitations).
+
+    fn is_i128_ty(&self, ty: Ty<'tcx>) -> bool {
+        matches!(
+            common::layout_scalar(self.layout_of(ty)).map(|s| s.primitive()),
+            Some(rustc_abi::Primitive::Int(rustc_abi::Integer::I128, _))
+        )
+    }
+
+    fn i128_alloc(&mut self) -> QbeValue {
+        self.f.emit_alloc(16, 8)
+    }
+
+    fn load_i128(&mut self, addr: QbeValue) -> (QbeValue, QbeValue) {
+        let lo = self.load_typed(addr.clone(), QbeType::I64);
+        let hi_addr = self.add_off(addr, 8);
+        let hi = self.load_typed(hi_addr, QbeType::I64);
+        (lo, hi)
+    }
+
+    fn store_i128(&mut self, addr: QbeValue, lo: QbeValue, hi: QbeValue) {
+        self.store_typed(addr.clone(), QbeType::I64, lo);
+        let hi_addr = self.add_off(addr, 8);
+        self.store_typed(hi_addr, QbeType::I64, hi);
+    }
+
+    fn i128_const(&mut self, bits: u128) -> QbeValue {
+        let addr = self.i128_alloc();
+        self.store_i128(
+            addr.clone(),
+            QbeValue::Int(bits as u64 as i64),
+            QbeValue::Int((bits >> 64) as u64 as i64),
+        );
+        addr
+    }
+
+    /// Address of an i128 operand (places already live in memory; constants
+    /// are materialized in a temporary).
+    fn operand_i128(&mut self, op: &Operand<'tcx>) -> QbeValue {
+        match op {
+            Operand::Copy(place) | Operand::Move(place) => self.place_addr(*place).0,
+            Operand::Constant(c) => {
+                let typing_env = ty::TypingEnv::fully_monomorphized();
+                let konst = self.monomorphize(c.const_);
+                let cv = match konst.eval(self.tcx, typing_env, c.span) {
+                    Ok(cv) => cv,
+                    Err(err) => self.tcx.sess.dcx().span_fatal(
+                        c.span,
+                        format!("qbe-mbt: constant evaluation failed: {err:?}"),
+                    ),
+                };
+                match cv {
+                    ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(int)) => {
+                        let ty = self.operand_ty(op);
+                        let size = self.layout_of(ty).size;
+                        if size.bytes() != 16 {
+                            self.fatal("qbe-mbt: i128 constant has a non-16-byte type");
+                        }
+                        self.i128_const(int.to_bits(size))
+                    }
+                    other => self.fatal(format!("qbe-mbt: unsupported i128 constant {other:?}")),
+                }
+            }
+            Operand::RuntimeChecks(_) => self.fatal("qbe-mbt: RuntimeChecks i128 operand"),
+        }
+    }
+
+    fn bool_l(&mut self, flag: QbeValue) -> QbeValue {
+        self.f.emit_un("extuw", QbeType::I64, flag)
+    }
+
+    fn i128_cmp_flag(
+        &mut self,
+        op: mir::BinOp,
+        a_lo: QbeValue,
+        a_hi: QbeValue,
+        b_lo: QbeValue,
+        b_hi: QbeValue,
+        signed: bool,
+    ) -> QbeValue {
+        let eq_hi = self
+            .f
+            .emit_bin("ceql", QbeType::I32, a_hi.clone(), b_hi.clone());
+        let eq_lo = self
+            .f
+            .emit_bin("ceql", QbeType::I32, a_lo.clone(), b_lo.clone());
+        let eq = self
+            .f
+            .emit_bin("and", QbeType::I32, eq_hi.clone(), eq_lo.clone());
+        match op {
+            mir::BinOp::Eq => eq,
+            mir::BinOp::Ne => self.f.emit_bin("xor", QbeType::I32, eq, QbeValue::Int(1)),
+            mir::BinOp::Lt | mir::BinOp::Le | mir::BinOp::Gt | mir::BinOp::Ge => {
+                let hi_lt_name = if signed { "csltl" } else { "cultl" };
+                let hi_gt_name = if signed { "csgtl" } else { "cugtl" };
+                let hi_lt = self
+                    .f
+                    .emit_bin(hi_lt_name, QbeType::I32, a_hi.clone(), b_hi.clone());
+                let hi_gt = self.f.emit_bin(hi_gt_name, QbeType::I32, a_hi, b_hi);
+                let lo_lt = self
+                    .f
+                    .emit_bin("cultl", QbeType::I32, a_lo.clone(), b_lo.clone());
+                let lo_gt = self.f.emit_bin("cugtl", QbeType::I32, a_lo, b_lo);
+                let lt = {
+                    let t = self.f.emit_bin("and", QbeType::I32, eq_hi.clone(), lo_lt);
+                    self.f.emit_bin("or", QbeType::I32, hi_lt, t)
+                };
+                let gt = {
+                    let t = self.f.emit_bin("and", QbeType::I32, eq_hi, lo_gt);
+                    self.f.emit_bin("or", QbeType::I32, hi_gt, t)
+                };
+                match op {
+                    mir::BinOp::Lt => lt,
+                    mir::BinOp::Le => self.f.emit_bin("or", QbeType::I32, lt, eq),
+                    mir::BinOp::Gt => gt,
+                    mir::BinOp::Ge => self.f.emit_bin("or", QbeType::I32, gt, eq),
+                    _ => unreachable!(),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn i128_mul(
+        &mut self,
+        a_lo: QbeValue,
+        a_hi: QbeValue,
+        b_lo: QbeValue,
+        b_hi: QbeValue,
+    ) -> (QbeValue, QbeValue) {
+        let mask = QbeValue::Int(0xFFFF_FFFF);
+        let cross1 = self
+            .f
+            .emit_bin("mul", QbeType::I64, a_lo.clone(), b_hi.clone());
+        let cross2 = self
+            .f
+            .emit_bin("mul", QbeType::I64, a_hi.clone(), b_lo.clone());
+        let a0 = self
+            .f
+            .emit_bin("and", QbeType::I64, a_lo.clone(), mask.clone());
+        let a1 = self
+            .f
+            .emit_bin("shr", QbeType::I64, a_lo.clone(), QbeValue::Int(32));
+        let b0 = self.f.emit_bin("and", QbeType::I64, b_lo.clone(), mask);
+        let b1 = self
+            .f
+            .emit_bin("shr", QbeType::I64, b_lo.clone(), QbeValue::Int(32));
+        let p00 = self.f.emit_bin("mul", QbeType::I64, a0.clone(), b0.clone());
+        let p01 = self.f.emit_bin("mul", QbeType::I64, a0, b1.clone());
+        let p10 = self.f.emit_bin("mul", QbeType::I64, a1.clone(), b0);
+        let p11 = self.f.emit_bin("mul", QbeType::I64, a1, b1);
+        let mid = self
+            .f
+            .emit_bin("add", QbeType::I64, p01.clone(), p10.clone());
+        let carry = self.f.emit_bin("cultl", QbeType::I32, mid.clone(), p01);
+        let carry_l = self.bool_l(carry);
+        let mid_shl = self
+            .f
+            .emit_bin("shl", QbeType::I64, mid.clone(), QbeValue::Int(32));
+        let lo = self.f.emit_bin("add", QbeType::I64, p00.clone(), mid_shl);
+        let lo_carry = self.f.emit_bin("cultl", QbeType::I32, lo.clone(), p00);
+        let lo_carry_l = self.bool_l(lo_carry);
+        let mid_shr = self.f.emit_bin("shr", QbeType::I64, mid, QbeValue::Int(32));
+        let hi0 = self.f.emit_bin("add", QbeType::I64, p11, mid_shr);
+        let carry_shl = self
+            .f
+            .emit_bin("shl", QbeType::I64, carry_l, QbeValue::Int(32));
+        let hi1 = self.f.emit_bin("add", QbeType::I64, hi0, carry_shl);
+        let hi2 = self.f.emit_bin("add", QbeType::I64, hi1, lo_carry_l);
+        let hi3 = self.f.emit_bin("add", QbeType::I64, hi2, cross1);
+        let hi = self.f.emit_bin("add", QbeType::I64, hi3, cross2);
+        (lo, hi)
+    }
+
+    fn i128_shift(
+        &mut self,
+        a_lo: QbeValue,
+        a_hi: QbeValue,
+        amt: QbeValue,
+        left: bool,
+        arith: bool,
+    ) -> (QbeValue, QbeValue) {
+        let ge = self
+            .f
+            .emit_bin("cugel", QbeType::I32, amt.clone(), QbeValue::Int(64));
+        let ge_blk = self.f.new_block();
+        let lt_blk = self.f.new_block();
+        let zero_blk = self.f.new_block();
+        let nz_blk = self.f.new_block();
+        let merge = self.f.new_block();
+        self.f.jnz(ge, ge_blk, lt_blk);
+
+        self.f.switch_to_block(ge_blk);
+        let shamt_l = self
+            .f
+            .emit_bin("sub", QbeType::I64, amt.clone(), QbeValue::Int(64));
+        let shamt = cast::truncate_int(self.f, shamt_l, QbeType::I64, QbeType::I32);
+        let (ge_lo, ge_hi) = if left {
+            (
+                QbeValue::Int(0),
+                self.f.emit_bin("shl", QbeType::I64, a_lo.clone(), shamt),
+            )
+        } else if arith {
+            (
+                self.f.emit_bin("sar", QbeType::I64, a_hi.clone(), shamt),
+                self.f
+                    .emit_bin("sar", QbeType::I64, a_hi.clone(), QbeValue::Int(63)),
+            )
+        } else {
+            (
+                self.f.emit_bin("shr", QbeType::I64, a_hi.clone(), shamt),
+                QbeValue::Int(0),
+            )
+        };
+        self.f.jmp(merge);
+
+        self.f.switch_to_block(lt_blk);
+        let is_zero = self
+            .f
+            .emit_bin("ceql", QbeType::I32, amt.clone(), QbeValue::Int(0));
+        self.f.jnz(is_zero, zero_blk, nz_blk);
+
+        self.f.switch_to_block(zero_blk);
+        let zero_lo = self.f.emit_un("copy", QbeType::I64, a_lo.clone());
+        let zero_hi = self.f.emit_un("copy", QbeType::I64, a_hi.clone());
+        self.f.jmp(merge);
+
+        self.f.switch_to_block(nz_blk);
+        let shamt = cast::truncate_int(self.f, amt.clone(), QbeType::I64, QbeType::I32);
+        let inv = self
+            .f
+            .emit_bin("sub", QbeType::I64, QbeValue::Int(64), amt.clone());
+        let inv = cast::truncate_int(self.f, inv, QbeType::I64, QbeType::I32);
+        let (nz_lo, nz_hi) = if left {
+            let lo = self
+                .f
+                .emit_bin("shl", QbeType::I64, a_lo.clone(), shamt.clone());
+            let a_hi_shl = self
+                .f
+                .emit_bin("shl", QbeType::I64, a_hi.clone(), shamt.clone());
+            let a_lo_shr = self.f.emit_bin("shr", QbeType::I64, a_lo.clone(), inv);
+            let hi = self.f.emit_bin("or", QbeType::I64, a_hi_shl, a_lo_shr);
+            (lo, hi)
+        } else {
+            let a_lo_shr = self
+                .f
+                .emit_bin("shr", QbeType::I64, a_lo.clone(), shamt.clone());
+            let a_hi_shl = self.f.emit_bin("shl", QbeType::I64, a_hi.clone(), inv);
+            let lo = self.f.emit_bin("or", QbeType::I64, a_lo_shr, a_hi_shl);
+            let hi = if arith {
+                self.f.emit_bin("sar", QbeType::I64, a_hi.clone(), shamt)
+            } else {
+                self.f.emit_bin("shr", QbeType::I64, a_hi.clone(), shamt)
+            };
+            (lo, hi)
+        };
+        self.f.jmp(merge);
+
+        self.f.switch_to_block(merge);
+        let lo = self.f.emit_phi(
+            QbeType::I64,
+            &[(ge_blk, ge_lo), (zero_blk, zero_lo), (nz_blk, nz_lo)],
+        );
+        let hi = self.f.emit_phi(
+            QbeType::I64,
+            &[(ge_blk, ge_hi), (zero_blk, zero_hi), (nz_blk, nz_hi)],
+        );
+        (lo, hi)
+    }
+
+    fn i128_to_float(&mut self, lo: QbeValue, hi: QbeValue, signed: bool, to: QbeType) -> QbeValue {
+        let hi_f = if signed {
+            self.f.emit_un("sltof", QbeType::F64, hi)
+        } else {
+            self.f.emit_un("ultof", QbeType::F64, hi)
+        };
+        let lo_f = self.f.emit_un("ultof", QbeType::F64, lo);
+        let scale = self.float_const(QbeType::F64, 0x43F0_0000_0000_0000u128);
+        let scaled = self.f.emit_bin("mul", QbeType::F64, hi_f, scale);
+        let sum = self.f.emit_bin("add", QbeType::F64, scaled, lo_f);
+        if to == QbeType::F32 {
+            self.f.emit_un("truncd", QbeType::F32, sum)
+        } else {
+            sum
+        }
+    }
+
+    fn i128_from_int(
+        &mut self,
+        v: QbeValue,
+        from_ty: Ty<'tcx>,
+        signed: bool,
+    ) -> (QbeValue, QbeValue) {
+        let qbe = self.qbe_type_of(from_ty);
+        let lo = cast::canon_to_l(self.f, v, qbe, signed);
+        let hi = if signed {
+            let neg = self
+                .f
+                .emit_bin("csltl", QbeType::I32, lo.clone(), QbeValue::Int(0));
+            let neg_l = self.bool_l(neg);
+            self.f
+                .emit_bin("sub", QbeType::I64, QbeValue::Int(0), neg_l)
+        } else {
+            QbeValue::Int(0)
+        };
+        (lo, hi)
+    }
+
+    fn i128_from_float(
+        &mut self,
+        v: QbeValue,
+        from_ty: Ty<'tcx>,
+        signed: bool,
+    ) -> (QbeValue, QbeValue) {
+        let qbe = self.qbe_type_of(from_ty);
+        let op = match (qbe, signed) {
+            (QbeType::F32, true) => "stosi",
+            (QbeType::F32, false) => "stoui",
+            (QbeType::F64, true) => "dtosi",
+            (QbeType::F64, false) => "dtoui",
+            _ => self.fatal("qbe-mbt: unsupported float to i128 conversion"),
+        };
+        let bits = self.f.emit_un(op, QbeType::I64, v);
+        if signed {
+            let neg = self
+                .f
+                .emit_bin("csltl", QbeType::I32, bits.clone(), QbeValue::Int(0));
+            let neg_l = self.bool_l(neg);
+            let hi = self
+                .f
+                .emit_bin("sub", QbeType::I64, QbeValue::Int(0), neg_l);
+            (bits, hi)
+        } else {
+            (bits, QbeValue::Int(0))
+        }
+    }
+
+    fn i128_apply_sign(
+        &mut self,
+        lo: QbeValue,
+        hi: QbeValue,
+        neg: QbeValue,
+    ) -> (QbeValue, QbeValue) {
+        let mask = self.bool_l(neg);
+        let mask = self.f.emit_bin("sub", QbeType::I64, QbeValue::Int(0), mask);
+        let t_lo = self.f.emit_bin("xor", QbeType::I64, lo, mask.clone());
+        let t_hi = self.f.emit_bin("xor", QbeType::I64, hi, mask.clone());
+        let borrow = self
+            .f
+            .emit_bin("cultl", QbeType::I32, t_lo.clone(), mask.clone());
+        let borrow = self.bool_l(borrow);
+        let new_lo = self.f.emit_bin("sub", QbeType::I64, t_lo, mask.clone());
+        let new_hi0 = self.f.emit_bin("sub", QbeType::I64, t_hi, mask);
+        let new_hi = self.f.emit_bin("sub", QbeType::I64, new_hi0, borrow);
+        (new_lo, new_hi)
+    }
+
+    fn i128_abs(&mut self, lo: QbeValue, hi: QbeValue) -> (QbeValue, QbeValue, QbeValue) {
+        let neg = self
+            .f
+            .emit_bin("csltl", QbeType::I32, hi.clone(), QbeValue::Int(0));
+        let (lo, hi) = self.i128_apply_sign(lo, hi, neg.clone());
+        (lo, hi, neg)
+    }
+
+    fn i128_udivmod_parts(
+        &mut self,
+        a_lo: QbeValue,
+        a_hi: QbeValue,
+        b_lo: QbeValue,
+        b_hi: QbeValue,
+    ) -> (QbeValue, QbeValue, QbeValue, QbeValue) {
+        let b_zero = {
+            let l = self
+                .f
+                .emit_bin("ceql", QbeType::I32, b_lo.clone(), QbeValue::Int(0));
+            let h = self
+                .f
+                .emit_bin("ceql", QbeType::I32, b_hi.clone(), QbeValue::Int(0));
+            self.f.emit_bin("and", QbeType::I32, l, h)
+        };
+        let zero_blk = self.f.new_block();
+        let entry_blk = self.f.new_block();
+        let loop_blk = self.f.new_block();
+        let body_blk = self.f.new_block();
+        let sub_blk = self.f.new_block();
+        let nosub_blk = self.f.new_block();
+        let end_blk = self.f.new_block();
+        self.f.jnz(b_zero, zero_blk, entry_blk);
+
+        self.f.switch_to_block(zero_blk);
+        self.f.emit_void0("hlt");
+
+        self.f.switch_to_block(entry_blk);
+        let a_lo_s = self.f.emit_alloc(8, 8);
+        let a_hi_s = self.f.emit_alloc(8, 8);
+        let q_lo_s = self.f.emit_alloc(8, 8);
+        let q_hi_s = self.f.emit_alloc(8, 8);
+        let r_lo_s = self.f.emit_alloc(8, 8);
+        let r_hi_s = self.f.emit_alloc(8, 8);
+        let i_s = self.f.emit_alloc(8, 8);
+        self.store_typed(a_lo_s.clone(), QbeType::I64, a_lo);
+        self.store_typed(a_hi_s.clone(), QbeType::I64, a_hi);
+        self.store_typed(q_lo_s.clone(), QbeType::I64, QbeValue::Int(0));
+        self.store_typed(q_hi_s.clone(), QbeType::I64, QbeValue::Int(0));
+        self.store_typed(r_lo_s.clone(), QbeType::I64, QbeValue::Int(0));
+        self.store_typed(r_hi_s.clone(), QbeType::I64, QbeValue::Int(0));
+        self.store_typed(i_s.clone(), QbeType::I64, QbeValue::Int(0));
+        self.f.jmp(loop_blk);
+
+        self.f.switch_to_block(loop_blk);
+        let i = self.load_typed(i_s.clone(), QbeType::I64);
+        let done = self
+            .f
+            .emit_bin("cugel", QbeType::I32, i, QbeValue::Int(128));
+        self.f.jnz(done, end_blk, body_blk);
+
+        self.f.switch_to_block(body_blk);
+        let a_lo = self.load_typed(a_lo_s.clone(), QbeType::I64);
+        let a_hi = self.load_typed(a_hi_s.clone(), QbeType::I64);
+        let q_lo = self.load_typed(q_lo_s.clone(), QbeType::I64);
+        let q_hi = self.load_typed(q_hi_s.clone(), QbeType::I64);
+        let r_lo = self.load_typed(r_lo_s.clone(), QbeType::I64);
+        let r_hi = self.load_typed(r_hi_s.clone(), QbeType::I64);
+        let bit = self
+            .f
+            .emit_bin("shr", QbeType::I64, a_hi.clone(), QbeValue::Int(63));
+        let bit = self.f.emit_bin("and", QbeType::I64, bit, QbeValue::Int(1));
+        let a_next_lo = self
+            .f
+            .emit_bin("shl", QbeType::I64, a_lo.clone(), QbeValue::Int(1));
+        let a_hi_shl = self
+            .f
+            .emit_bin("shl", QbeType::I64, a_hi.clone(), QbeValue::Int(1));
+        let a_lo_shr = self
+            .f
+            .emit_bin("shr", QbeType::I64, a_lo, QbeValue::Int(63));
+        let a_next_hi = self.f.emit_bin("or", QbeType::I64, a_hi_shl, a_lo_shr);
+        let r_next_lo = self
+            .f
+            .emit_bin("shl", QbeType::I64, r_lo.clone(), QbeValue::Int(1));
+        let r_next_lo = self.f.emit_bin("or", QbeType::I64, r_next_lo, bit);
+        let r_hi_shl = self
+            .f
+            .emit_bin("shl", QbeType::I64, r_hi.clone(), QbeValue::Int(1));
+        let r_lo_shr = self
+            .f
+            .emit_bin("shr", QbeType::I64, r_lo, QbeValue::Int(63));
+        let r_next_hi = self.f.emit_bin("or", QbeType::I64, r_hi_shl, r_lo_shr);
+        let q_next_lo = self
+            .f
+            .emit_bin("shl", QbeType::I64, q_lo.clone(), QbeValue::Int(1));
+        let q_hi_shl = self.f.emit_bin("shl", QbeType::I64, q_hi, QbeValue::Int(1));
+        let q_lo_shr = self
+            .f
+            .emit_bin("shr", QbeType::I64, q_lo, QbeValue::Int(63));
+        let q_next_hi = self.f.emit_bin("or", QbeType::I64, q_hi_shl, q_lo_shr);
+        let ge = self.i128_cmp_flag(
+            mir::BinOp::Ge,
+            r_next_lo.clone(),
+            r_next_hi.clone(),
+            b_lo.clone(),
+            b_hi.clone(),
+            false,
+        );
+        let i = self.load_typed(i_s.clone(), QbeType::I64);
+        let i_next = self.f.emit_bin("add", QbeType::I64, i, QbeValue::Int(1));
+        self.f.jnz(ge, sub_blk, nosub_blk);
+
+        self.f.switch_to_block(sub_blk);
+        let new_r_lo = self
+            .f
+            .emit_bin("sub", QbeType::I64, r_next_lo.clone(), b_lo.clone());
+        let borrow = self
+            .f
+            .emit_bin("cultl", QbeType::I32, r_next_lo.clone(), b_lo.clone());
+        let borrow = self.bool_l(borrow);
+        let new_r_hi0 = self
+            .f
+            .emit_bin("sub", QbeType::I64, r_next_hi.clone(), b_hi.clone());
+        let new_r_hi = self.f.emit_bin("sub", QbeType::I64, new_r_hi0, borrow);
+        let new_q_lo = self
+            .f
+            .emit_bin("or", QbeType::I64, q_next_lo.clone(), QbeValue::Int(1));
+        self.store_typed(a_lo_s.clone(), QbeType::I64, a_next_lo.clone());
+        self.store_typed(a_hi_s.clone(), QbeType::I64, a_next_hi.clone());
+        self.store_typed(q_lo_s.clone(), QbeType::I64, new_q_lo);
+        self.store_typed(q_hi_s.clone(), QbeType::I64, q_next_hi.clone());
+        self.store_typed(r_lo_s.clone(), QbeType::I64, new_r_lo);
+        self.store_typed(r_hi_s.clone(), QbeType::I64, new_r_hi);
+        self.store_typed(i_s.clone(), QbeType::I64, i_next.clone());
+        self.f.jmp(loop_blk);
+
+        self.f.switch_to_block(nosub_blk);
+        self.store_typed(a_lo_s.clone(), QbeType::I64, a_next_lo.clone());
+        self.store_typed(a_hi_s.clone(), QbeType::I64, a_next_hi.clone());
+        self.store_typed(q_lo_s.clone(), QbeType::I64, q_next_lo.clone());
+        self.store_typed(q_hi_s.clone(), QbeType::I64, q_next_hi.clone());
+        self.store_typed(r_lo_s.clone(), QbeType::I64, r_next_lo.clone());
+        self.store_typed(r_hi_s.clone(), QbeType::I64, r_next_hi.clone());
+        self.store_typed(i_s.clone(), QbeType::I64, i_next.clone());
+        self.f.jmp(loop_blk);
+
+        self.f.switch_to_block(end_blk);
+        let q_lo = self.load_typed(q_lo_s.clone(), QbeType::I64);
+        let q_hi = self.load_typed(q_hi_s.clone(), QbeType::I64);
+        let r_lo = self.load_typed(r_lo_s.clone(), QbeType::I64);
+        let r_hi = self.load_typed(r_hi_s.clone(), QbeType::I64);
+        (q_lo, q_hi, r_lo, r_hi)
+    }
+
+    fn codegen_i128_with_overflow(
+        &mut self,
+        op: mir::BinOp,
+        a: &Operand<'tcx>,
+        b: &Operand<'tcx>,
+        dst: QbeValue,
+        layout: TyAndLayout<'tcx>,
+    ) {
+        let operand_ty = self.operand_ty(a);
+        let signed = common::ty_is_signed(operand_ty);
+        let a_addr = self.operand_i128(a);
+        let b_addr = self.operand_i128(b);
+        let (a_lo, a_hi) = self.load_i128(a_addr);
+        let (b_lo, b_hi) = self.load_i128(b_addr);
+        let (lo, hi, flag) = match op {
+            mir::BinOp::AddWithOverflow | mir::BinOp::SubWithOverflow => {
+                let is_add = matches!(op, mir::BinOp::AddWithOverflow);
+                let lo = self.f.emit_bin(
+                    if is_add { "add" } else { "sub" },
+                    QbeType::I64,
+                    a_lo.clone(),
+                    b_lo.clone(),
+                );
+                let carry = self.f.emit_bin(
+                    if is_add { "cultl" } else { "cultl" },
+                    QbeType::I32,
+                    if is_add { lo.clone() } else { a_lo.clone() },
+                    if is_add { a_lo.clone() } else { b_lo.clone() },
+                );
+                let carry_l = self.bool_l(carry);
+                let hi0 = self.f.emit_bin(
+                    if is_add { "add" } else { "sub" },
+                    QbeType::I64,
+                    a_hi.clone(),
+                    b_hi.clone(),
+                );
+                let hi = self.f.emit_bin(
+                    if is_add { "add" } else { "sub" },
+                    QbeType::I64,
+                    hi0,
+                    carry_l,
+                );
+                let flag = if signed {
+                    let sign = |this: &mut Self, v: QbeValue| {
+                        this.f.emit_bin("csltl", QbeType::I32, v, QbeValue::Int(0))
+                    };
+                    let sa = sign(self, a_hi.clone());
+                    let sb = sign(self, b_hi.clone());
+                    let sr = sign(self, hi.clone());
+                    if is_add {
+                        let same = self.f.emit_bin("ceqw", QbeType::I32, sa.clone(), sb);
+                        let changed = self.f.emit_bin("cnew", QbeType::I32, sr, sa);
+                        self.f.emit_bin("and", QbeType::I32, same, changed)
+                    } else {
+                        let diff = self.f.emit_bin("cnew", QbeType::I32, sa.clone(), sb);
+                        let changed = self.f.emit_bin("cnew", QbeType::I32, sr, sa);
+                        self.f.emit_bin("and", QbeType::I32, diff, changed)
+                    }
+                } else if is_add {
+                    self.i128_cmp_flag(
+                        mir::BinOp::Lt,
+                        lo.clone(),
+                        hi.clone(),
+                        a_lo.clone(),
+                        a_hi.clone(),
+                        false,
+                    )
+                } else {
+                    self.i128_cmp_flag(
+                        mir::BinOp::Lt,
+                        a_lo.clone(),
+                        a_hi.clone(),
+                        b_lo.clone(),
+                        b_hi.clone(),
+                        false,
+                    )
+                };
+                (lo, hi, flag)
+            }
+            mir::BinOp::MulWithOverflow => {
+                let (lo, hi) =
+                    self.i128_mul(a_lo.clone(), a_hi.clone(), b_lo.clone(), b_hi.clone());
+                // 256-bit product via 32-bit limbs to detect overflow.
+                let mask = QbeValue::Int(0xFFFF_FFFF);
+                let mut al: Vec<QbeValue> = (0..4).map(|_| QbeValue::Int(0)).collect();
+                let mut bl: Vec<QbeValue> = (0..4).map(|_| QbeValue::Int(0)).collect();
+                al[0] = self
+                    .f
+                    .emit_bin("and", QbeType::I64, a_lo.clone(), mask.clone());
+                al[1] = self
+                    .f
+                    .emit_bin("shr", QbeType::I64, a_lo, QbeValue::Int(32));
+                al[2] = self
+                    .f
+                    .emit_bin("and", QbeType::I64, a_hi.clone(), mask.clone());
+                al[3] = self
+                    .f
+                    .emit_bin("shr", QbeType::I64, a_hi, QbeValue::Int(32));
+                bl[0] = self
+                    .f
+                    .emit_bin("and", QbeType::I64, b_lo.clone(), mask.clone());
+                bl[1] = self
+                    .f
+                    .emit_bin("shr", QbeType::I64, b_lo, QbeValue::Int(32));
+                bl[2] = self
+                    .f
+                    .emit_bin("and", QbeType::I64, b_hi.clone(), mask.clone());
+                bl[3] = self
+                    .f
+                    .emit_bin("shr", QbeType::I64, b_hi, QbeValue::Int(32));
+                let mut p: Vec<QbeValue> = (0..8).map(|_| QbeValue::Int(0)).collect();
+                for i in 0..4 {
+                    let mut carry = QbeValue::Int(0);
+                    for j in 0..4 {
+                        let prod =
+                            self.f
+                                .emit_bin("mul", QbeType::I64, al[i].clone(), bl[j].clone());
+                        let t0 = self.f.emit_bin("add", QbeType::I64, p[i + j].clone(), prod);
+                        let t = self.f.emit_bin("add", QbeType::I64, t0, carry.clone());
+                        p[i + j] = self
+                            .f
+                            .emit_bin("and", QbeType::I64, t.clone(), mask.clone());
+                        carry = self.f.emit_bin("shr", QbeType::I64, t, QbeValue::Int(32));
+                    }
+                    p[i + 4] = carry;
+                }
+                let flag = if signed {
+                    let sign = self.f.emit_bin(
+                        "and",
+                        QbeType::I64,
+                        p[3].clone(),
+                        QbeValue::Int(0x8000_0000),
+                    );
+                    let sign = self
+                        .f
+                        .emit_bin("cnel", QbeType::I32, sign, QbeValue::Int(0));
+                    let sign_l = self.bool_l(sign);
+                    let exp = self
+                        .f
+                        .emit_bin("sub", QbeType::I64, QbeValue::Int(0), sign_l);
+                    let mut flag = QbeValue::Int(0);
+                    for k in 4..8 {
+                        let ne = self
+                            .f
+                            .emit_bin("cnel", QbeType::I32, p[k].clone(), exp.clone());
+                        flag = self.f.emit_bin("or", QbeType::I32, flag, ne);
+                    }
+                    flag
+                } else {
+                    let mut flag = QbeValue::Int(0);
+                    for k in 4..8 {
+                        let ne =
+                            self.f
+                                .emit_bin("cnel", QbeType::I32, p[k].clone(), QbeValue::Int(0));
+                        flag = self.f.emit_bin("or", QbeType::I32, flag, ne);
+                    }
+                    flag
+                };
+                (lo, hi, flag)
+            }
+            _ => unreachable!(),
+        };
+        let off_value = layout.fields.offset(0).bytes();
+        let off_flag = layout.fields.offset(1).bytes();
+        let value_addr = self.add_off(dst.clone(), off_value);
+        self.store_i128(value_addr, lo, hi);
+        let flag_addr = self.add_off(dst, off_flag);
+        self.store_typed(flag_addr, QbeType::I8, flag);
+    }
+
+    fn codegen_i128_assign(&mut self, place: Place<'tcx>, rvalue: &mir::Rvalue<'tcx>, span: Span) {
+        let (dst, _ty) = self.place_addr(place);
+        match rvalue {
+            mir::Rvalue::Use(op, _) => {
+                let src = self.operand_i128(op);
+                self.copy_place(dst, src, 16);
+            }
+            mir::Rvalue::BinaryOp(op, operands) => {
+                let (a, b) = &**operands;
+                let a_addr = self.operand_i128(a);
+                let (a_lo, a_hi) = self.load_i128(a_addr);
+                let is_shift = matches!(
+                    op,
+                    mir::BinOp::Shl
+                        | mir::BinOp::ShlUnchecked
+                        | mir::BinOp::Shr
+                        | mir::BinOp::ShrUnchecked
+                );
+                let shift_amt = if is_shift {
+                    Some(self.i128_shift_amount(b))
+                } else {
+                    None
+                };
+                let (b_lo, b_hi) = if is_shift {
+                    (QbeValue::Int(0), QbeValue::Int(0))
+                } else {
+                    let b_addr = self.operand_i128(b);
+                    self.load_i128(b_addr)
+                };
+                let signed = common::ty_is_signed(self.operand_ty(a));
+                let (lo, hi) = match op {
+                    mir::BinOp::Add | mir::BinOp::AddUnchecked => {
+                        let lo = self
+                            .f
+                            .emit_bin("add", QbeType::I64, a_lo.clone(), b_lo.clone());
+                        let carry = self.f.emit_bin("cultl", QbeType::I32, lo.clone(), a_lo);
+                        let carry = self.bool_l(carry);
+                        let hi0 = self.f.emit_bin("add", QbeType::I64, a_hi, b_hi);
+                        let hi = self.f.emit_bin("add", QbeType::I64, hi0, carry);
+                        (lo, hi)
+                    }
+                    mir::BinOp::Sub | mir::BinOp::SubUnchecked => {
+                        let lo = self
+                            .f
+                            .emit_bin("sub", QbeType::I64, a_lo.clone(), b_lo.clone());
+                        let borrow = self.f.emit_bin("cultl", QbeType::I32, a_lo, b_lo);
+                        let borrow = self.bool_l(borrow);
+                        let hi0 = self.f.emit_bin("sub", QbeType::I64, a_hi, b_hi);
+                        let hi = self.f.emit_bin("sub", QbeType::I64, hi0, borrow);
+                        (lo, hi)
+                    }
+                    mir::BinOp::Mul | mir::BinOp::MulUnchecked => {
+                        self.i128_mul(a_lo, a_hi, b_lo, b_hi)
+                    }
+                    mir::BinOp::BitAnd => (
+                        self.f.emit_bin("and", QbeType::I64, a_lo, b_lo),
+                        self.f.emit_bin("and", QbeType::I64, a_hi, b_hi),
+                    ),
+                    mir::BinOp::BitOr => (
+                        self.f.emit_bin("or", QbeType::I64, a_lo, b_lo),
+                        self.f.emit_bin("or", QbeType::I64, a_hi, b_hi),
+                    ),
+                    mir::BinOp::BitXor => (
+                        self.f.emit_bin("xor", QbeType::I64, a_lo, b_lo),
+                        self.f.emit_bin("xor", QbeType::I64, a_hi, b_hi),
+                    ),
+                    mir::BinOp::Shl | mir::BinOp::ShlUnchecked => {
+                        self.i128_shift(a_lo, a_hi, shift_amt.unwrap(), true, false)
+                    }
+                    mir::BinOp::Shr | mir::BinOp::ShrUnchecked => {
+                        self.i128_shift(a_lo, a_hi, shift_amt.unwrap(), false, signed)
+                    }
+                    mir::BinOp::Div | mir::BinOp::Rem => {
+                        let (q_lo, q_hi, r_lo, r_hi) = if signed {
+                            let (aa_lo, aa_hi, sa) = self.i128_abs(a_lo, a_hi);
+                            let (bb_lo, bb_hi, sb) = self.i128_abs(b_lo, b_hi);
+                            let (q_lo, q_hi, r_lo, r_hi) =
+                                self.i128_udivmod_parts(aa_lo, aa_hi, bb_lo, bb_hi);
+                            let q_neg = self.f.emit_bin("xor", QbeType::I32, sa.clone(), sb);
+                            let (q_lo, q_hi) = self.i128_apply_sign(q_lo, q_hi, q_neg);
+                            let (r_lo, r_hi) = self.i128_apply_sign(r_lo, r_hi, sa);
+                            (q_lo, q_hi, r_lo, r_hi)
+                        } else {
+                            self.i128_udivmod_parts(a_lo, a_hi, b_lo, b_hi)
+                        };
+                        if matches!(op, mir::BinOp::Div) {
+                            (q_lo, q_hi)
+                        } else {
+                            (r_lo, r_hi)
+                        }
+                    }
+                    other => self.fatal(format!(
+                        "qbe-mbt: unsupported i128 binary operation {other:?}"
+                    )),
+                };
+                self.store_i128(dst, lo, hi);
+            }
+            mir::Rvalue::UnaryOp(op, a) => {
+                let a_addr = self.operand_i128(a);
+                let (a_lo, a_hi) = self.load_i128(a_addr);
+                let (lo, hi) = match op {
+                    mir::UnOp::Not => (
+                        self.f
+                            .emit_bin("xor", QbeType::I64, a_lo, QbeValue::Int(-1)),
+                        self.f
+                            .emit_bin("xor", QbeType::I64, a_hi, QbeValue::Int(-1)),
+                    ),
+                    mir::UnOp::Neg => {
+                        let lo =
+                            self.f
+                                .emit_bin("sub", QbeType::I64, QbeValue::Int(0), a_lo.clone());
+                        let borrow = self
+                            .f
+                            .emit_bin("cnel", QbeType::I32, a_lo, QbeValue::Int(0));
+                        let borrow = self.bool_l(borrow);
+                        let hi0 = self.f.emit_bin("sub", QbeType::I64, QbeValue::Int(0), a_hi);
+                        let hi = self.f.emit_bin("sub", QbeType::I64, hi0, borrow);
+                        (lo, hi)
+                    }
+                    mir::UnOp::PtrMetadata => self.fatal("qbe-mbt: PtrMetadata on i128"),
+                };
+                self.store_i128(dst, lo, hi);
+            }
+            mir::Rvalue::Cast(kind, op, _to_ty) => {
+                let from_ty = self.operand_ty(op);
+                if self.is_i128_ty(from_ty) {
+                    let src = self.operand_i128(op);
+                    self.copy_place(dst, src, 16);
+                    return;
+                }
+                let from_layout = self.layout_of(from_ty);
+                if matches!(
+                    kind,
+                    mir::CastKind::Transmute | mir::CastKind::BoxDerefTransmute
+                ) && from_layout.size.bytes() == 16
+                    && !self.is_i128_ty(from_ty)
+                {
+                    let place = match op {
+                        Operand::Copy(place) | Operand::Move(place) => *place,
+                        _ => self.fatal("qbe-mbt: transmute of a constant to i128"),
+                    };
+                    let (addr, _ty) = self.place_addr(place);
+                    let (lo, hi) = self.load_i128(addr);
+                    self.store_i128(dst, lo, hi);
+                    return;
+                }
+                let signed = common::ty_is_signed(from_ty);
+                let (lo, hi) = if common::layout_scalar(from_layout)
+                    .is_some_and(|s| matches!(s.primitive(), rustc_abi::Primitive::Float(_)))
+                {
+                    let v = self.operand_scalar(op);
+                    self.i128_from_float(v, from_ty, signed)
+                } else if matches!(
+                    kind,
+                    mir::CastKind::Transmute
+                        | mir::CastKind::BoxDerefTransmute
+                        | mir::CastKind::Subtype
+                        | mir::CastKind::PtrToPtr
+                ) {
+                    let v = self.operand_scalar(op);
+                    self.i128_from_int(v, from_ty, false)
+                } else {
+                    let v = self.operand_scalar(op);
+                    self.i128_from_int(v, from_ty, signed)
+                };
+                self.store_i128(dst, lo, hi);
+            }
+            other => self
+                .tcx
+                .sess
+                .dcx()
+                .span_fatal(span, format!("qbe-mbt: unsupported i128 rvalue {other:?}")),
+        }
+    }
+
+    fn i128_shift_amount(&mut self, b: &Operand<'tcx>) -> QbeValue {
+        let ty = self.operand_ty(b);
+        let qbe = self.qbe_type_of(ty);
+        let v = self.operand_scalar(b);
+        let v = cast::canon_to_l(self.f, v, qbe, false);
+        self.f.emit_bin("and", QbeType::I64, v, QbeValue::Int(127))
     }
 
     /// Build an unsized reference/raw pointer value (data pointer + metadata)
@@ -753,20 +1831,18 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             .unwrap_or_else(|| self.fatal("qbe-mbt: unsized reference without a pair layout"));
         let a_qbe = common::scalar_to_qbe_type(self.tcx, a);
         let b_qbe = common::scalar_to_qbe_type(self.tcx, b);
-        let (addr, _ty) = self.place_addr(place);
+        let (addr, _ty, meta) = self.place_parts(place);
         self.store_typed(dst.clone(), a_qbe, addr);
-        let is_deref = place
-            .projection
-            .last()
-            .is_some_and(|p| matches!(p, mir::ProjectionElem::Deref));
-        if !is_deref || place.projection.len() != 1 {
-            self.fatal(
-                "qbe-mbt: unsized reference metadata from a projected place is not implemented yet (M3)",
-            );
-        }
-        let base = self.local_addr(place.local);
-        let meta_addr = self.add_off(base, b_off.bytes());
-        let meta = self.load_typed(meta_addr, b_qbe);
+        let meta = match meta {
+            Some(meta) => meta,
+            None => {
+                // The place itself is a fat pointer in memory (rare); use its
+                // metadata word.
+                let base = self.local_addr(place.local);
+                let meta_addr = self.add_off(base, b_off.bytes());
+                self.load_typed(meta_addr, b_qbe)
+            }
+        };
         let dst_b = self.add_off(dst, b_off.bytes());
         self.store_typed(dst_b, b_qbe, meta);
     }
@@ -791,7 +1867,11 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     | mir::BinOp::MulWithOverflow
             ) {
                 let (a, b) = &**operands;
-                self.codegen_with_overflow(*op, a, b, dst, layout);
+                if self.is_i128_ty(self.operand_ty(a)) {
+                    self.codegen_i128_with_overflow(*op, a, b, dst, layout);
+                } else {
+                    self.codegen_with_overflow(*op, a, b, dst, layout);
+                }
                 return;
             }
         }
@@ -860,6 +1940,29 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             mir::Rvalue::Cast(kind, op, _to_ty) => {
                 if matches!(
                     kind,
+                    mir::CastKind::Transmute | mir::CastKind::BoxDerefTransmute
+                ) {
+                    let from_ty = self.operand_ty(op);
+                    let from_layout = self.layout_of(from_ty);
+                    let to_size = self.layout_of(ty).size;
+                    if self.is_i128_ty(from_ty) && to_size.bytes() == 16 {
+                        let src = self.operand_i128(op);
+                        self.copy_place(dst, src, 16);
+                        return;
+                    }
+                    if common::layout_scalar(from_layout).is_some()
+                        && from_layout.size == to_size
+                        && to_size.bytes() <= 8
+                    {
+                        let v = self.operand_scalar(op);
+                        let tmp = self.f.emit_alloc(8, 8);
+                        self.store_typed(tmp.clone(), self.qbe_type_of(from_ty), v);
+                        self.copy_place(dst, tmp, to_size.bytes());
+                        return;
+                    }
+                }
+                if matches!(
+                    kind,
                     mir::CastKind::PointerCoercion(
                         rustc_middle::ty::adjustment::PointerCoercion::Unsize,
                         _
@@ -868,6 +1971,127 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     // Unsizing to a slice or trait object: data pointer plus
                     // length/vtable metadata.
                     let from_ty = self.operand_ty(op);
+                    if let ty::Adt(def, args) = from_ty.kind() {
+                        let dst_args = match ty.kind() {
+                            ty::Adt(dst_def, dst_args) if dst_def == def => Some(dst_args),
+                            _ => None,
+                        };
+                        if let Some(dst_args) = dst_args {
+                            let src_inner = args.type_at(0);
+                            let dst_inner = dst_args.type_at(0);
+                            if self.layout_of(dst_inner).is_sized() {
+                                self.fatal(format!(
+                                    "qbe-mbt: struct unsizing without an unsized tail: {from_ty} -> {ty}"
+                                ));
+                            }
+                            let (a, b, b_off) = common::layout_scalar_pair(self.layout_of(ty))
+                                .unwrap_or_else(|| {
+                                    self.fatal("qbe-mbt: Box unsizing to a non-pair layout")
+                                });
+                            let a_ty = common::scalar_to_qbe_type(self.tcx, a);
+                            let b_ty = common::scalar_to_qbe_type(self.tcx, b);
+                            let src_pair =
+                                common::layout_scalar_pair(self.layout_of(from_ty)).is_some();
+                            let (data, old_meta) = if src_pair {
+                                let place = match op {
+                                    Operand::Copy(place) | Operand::Move(place) => *place,
+                                    _ => self.fatal("qbe-mbt: Box unsizing of a constant"),
+                                };
+                                let (addr, _ty) = self.place_addr(place);
+                                let data = self.load_typed(addr.clone(), QbeType::Ptr);
+                                let meta_addr = self.add_off(addr, 8);
+                                let meta = self.load_typed(meta_addr, QbeType::Ptr);
+                                (data, Some(meta))
+                            } else {
+                                (self.operand_scalar(op), None)
+                            };
+                            self.store_typed(dst.clone(), a_ty, data);
+                            let meta = match dst_inner.kind() {
+                                ty::Dynamic(predicates, _) => {
+                                    let dst_principal =
+                                        predicates.iter().find_map(|pred| {
+                                            match pred.skip_binder() {
+                                                ty::ExistentialPredicate::Trait(tr) => Some((
+                                                    tr.def_id,
+                                                    pred.map_bound(|p| match p {
+                                                        ty::ExistentialPredicate::Trait(tr) => tr,
+                                                        _ => unreachable!(),
+                                                    }),
+                                                )),
+                                                _ => None,
+                                            }
+                                        });
+                                    if let Some(old_meta) = old_meta {
+                                        let src_principal = match src_inner.kind() {
+                                            ty::Dynamic(preds, _) => {
+                                                preds.iter().find_map(|pred| {
+                                                    match pred.skip_binder() {
+                                                        ty::ExistentialPredicate::Trait(tr) => {
+                                                            Some(tr.def_id)
+                                                        }
+                                                        _ => None,
+                                                    }
+                                                })
+                                            }
+                                            _ => None,
+                                        };
+                                        let dst_pid = dst_principal.as_ref().map(|(id, _)| *id);
+                                        if src_principal != dst_pid && dst_pid.is_some() {
+                                            match self
+                                                .tcx
+                                                .supertrait_vtable_slot((src_inner, dst_inner))
+                                            {
+                                                Some(slot) => {
+                                                    let entry =
+                                                        self.add_off(old_meta, slot as u64 * 8);
+                                                    self.load_typed(entry, QbeType::Ptr)
+                                                }
+                                                None => old_meta,
+                                            }
+                                        } else {
+                                            old_meta
+                                        }
+                                    } else {
+                                        let principal = dst_principal.map(|(_, binder)| {
+                                            self.tcx.instantiate_bound_regions_with_erased(binder)
+                                        });
+                                        let alloc_id =
+                                            self.tcx.vtable_allocation((src_inner, principal));
+                                        let symbol = self.consts.add_alloc(alloc_id);
+                                        QbeValue::Global(symbol)
+                                    }
+                                }
+                                ty::Slice(_) => {
+                                    if let Some(old_meta) = old_meta {
+                                        old_meta
+                                    } else {
+                                        match src_inner.kind() {
+                                            ty::Array(_, len) => QbeValue::Int(
+                                                (*len).try_to_target_usize(self.tcx).unwrap_or_else(
+                                                    || {
+                                                        self.fatal(
+                                                            "qbe-mbt: array length is not a usize",
+                                                        )
+                                                    },
+                                                )
+                                                    as i64,
+                                            ),
+                                            other => self.fatal(format!(
+                                                "qbe-mbt: unsizing Box slice from {other:?}"
+                                            )),
+                                        }
+                                    }
+                                }
+                                other => self.fatal(format!(
+                                    "qbe-mbt: unsizing Box to {other:?} is not implemented yet (M4)"
+                                )),
+                            };
+                            let dst_b = self.add_off(dst, b_off.bytes());
+                            self.store_typed(dst_b, b_ty, meta);
+                            return;
+                        }
+                    }
+
                     let src_pointee = match from_ty.kind() {
                         ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
                         other => self.fatal(format!(
@@ -886,35 +2110,122 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         });
                     let a_ty = common::scalar_to_qbe_type(self.tcx, a);
                     let b_ty = common::scalar_to_qbe_type(self.tcx, b);
-                    let ptr = self.operand_scalar(op);
-                    self.store_typed(dst.clone(), a_ty, ptr);
-                    let meta = match dst_pointee.kind() {
-                        ty::Slice(_) => {
-                            let len = match src_pointee.kind() {
-                                ty::Array(_, len) => {
-                                    (*len).try_to_target_usize(self.tcx).unwrap_or_else(|| {
-                                        self.fatal("qbe-mbt: array length is not a usize")
-                                    })
-                                }
-                                other => {
-                                    self.fatal(format!("qbe-mbt: unsizing slice from {other:?}"))
-                                }
-                            };
-                            QbeValue::Int(len as i64)
-                        }
-                        ty::Dynamic(predicates, _) => {
-                            let trait_ref =
-                                predicates.iter().find_map(|pred| match pred.skip_binder() {
-                                    ty::ExistentialPredicate::Trait(trait_ref) => Some(trait_ref),
+                    let src_pair = common::layout_scalar_pair(self.layout_of(from_ty)).is_some();
+                    let (data, src_meta) = if src_pair {
+                        let place = match op {
+                            Operand::Copy(place) | Operand::Move(place) => *place,
+                            _ => self.fatal("qbe-mbt: unsizing cast of a pair constant"),
+                        };
+                        let (addr, _ty) = self.place_addr(place);
+                        let data = self.load_typed(addr.clone(), QbeType::Ptr);
+                        let meta_addr = self.add_off(addr, 8);
+                        let meta = self.load_typed(meta_addr, QbeType::Ptr);
+                        (data, Some(meta))
+                    } else {
+                        (self.operand_scalar(op), None)
+                    };
+                    self.store_typed(dst.clone(), a_ty, data);
+                    let meta = if let Some(meta) = src_meta {
+                        // Adding auto traits to an existing trait object keeps
+                        // the vtable. Principal changes (dyn upcasting) need
+                        // vtable-slot adjustment and are M4.
+                        let src_principal = match src_pointee.kind() {
+                            ty::Dynamic(preds, _) => {
+                                preds.iter().find_map(|pred| match pred.skip_binder() {
+                                    ty::ExistentialPredicate::Trait(tr) => Some(tr.def_id),
                                     _ => None,
-                                });
-                            let alloc_id = self.tcx.vtable_allocation((src_pointee, trait_ref));
-                            let symbol = self.consts.add_alloc(alloc_id);
-                            QbeValue::Global(symbol)
+                                })
+                            }
+                            _ => None,
+                        };
+                        let dst_principal = match dst_pointee.kind() {
+                            ty::Dynamic(preds, _) => {
+                                preds.iter().find_map(|pred| match pred.skip_binder() {
+                                    ty::ExistentialPredicate::Trait(tr) => Some(tr.def_id),
+                                    _ => None,
+                                })
+                            }
+                            _ => None,
+                        };
+                        if src_principal != dst_principal && dst_principal.is_some() {
+                            match self.tcx.supertrait_vtable_slot((src_pointee, dst_pointee)) {
+                                Some(slot) => {
+                                    let entry = self.add_off(meta, slot as u64 * 8);
+                                    self.load_typed(entry, QbeType::Ptr)
+                                }
+                                // rustc's codegen reuses the vtable when no
+                                // slot is reported (entries are already at the
+                                // same offset or the upcast is impossible).
+                                None => meta,
+                            }
+                        } else {
+                            meta
                         }
-                        other => self.fatal(format!(
-                            "qbe-mbt: unsizing cast to unsupported pointee {other:?}"
-                        )),
+                    } else {
+                        match dst_pointee.kind() {
+                            ty::Slice(_) => {
+                                let len = match src_pointee.kind() {
+                                    ty::Array(_, len) => {
+                                        (*len).try_to_target_usize(self.tcx).unwrap_or_else(|| {
+                                            self.fatal("qbe-mbt: array length is not a usize")
+                                        })
+                                    }
+                                    other => self
+                                        .fatal(format!("qbe-mbt: unsizing slice from {other:?}")),
+                                };
+                                QbeValue::Int(len as i64)
+                            }
+                            ty::Dynamic(predicates, _) => {
+                                let trait_ref = predicates
+                                    .iter()
+                                    .find_map(|pred| match pred.skip_binder() {
+                                        ty::ExistentialPredicate::Trait(_) => {
+                                            Some(pred.map_bound(|pred| match pred {
+                                                ty::ExistentialPredicate::Trait(trait_ref) => {
+                                                    trait_ref
+                                                }
+                                                _ => unreachable!(),
+                                            }))
+                                        }
+                                        _ => None,
+                                    })
+                                    .map(|binder| {
+                                        self.tcx.instantiate_bound_regions_with_erased(binder)
+                                    });
+                                let alloc_id = self.tcx.vtable_allocation((src_pointee, trait_ref));
+                                let symbol = self.consts.add_alloc(alloc_id);
+                                QbeValue::Global(symbol)
+                            }
+                            _ if !self.layout_of(dst_pointee).is_sized() => {
+                                // Struct unsizing: the metadata is the length of
+                                // the array in the sized source's tail field.
+                                let src_layout = self.layout_of(src_pointee);
+                                let cx = common::FullyMonomorphizedLayoutCx(self.tcx);
+                                let mut len = None;
+                                for i in 0..src_layout.fields.count() {
+                                    let f = src_layout.field(&cx, i);
+                                    if let ty::Array(_, l) = f.ty.kind() {
+                                        len = Some(
+                                            (*l).try_to_target_usize(self.tcx).unwrap_or_else(
+                                                || {
+                                                    self.fatal(
+                                                        "qbe-mbt: array length is not a usize",
+                                                    )
+                                                },
+                                            ),
+                                        );
+                                    }
+                                }
+                                QbeValue::Int(len.unwrap_or_else(|| {
+                                self.fatal(format!(
+                                    "qbe-mbt: cannot find the array tail when unsizing to {dst_pointee}"
+                                ))
+                            }) as i64)
+                            }
+                            other => self.fatal(format!(
+                                "qbe-mbt: unsizing cast to unsupported pointee {other:?}"
+                            )),
+                        }
                     };
                     let dst_b = self.add_off(dst, b_off.bytes());
                     self.store_typed(dst_b, b_ty, meta);
@@ -999,6 +2310,22 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 }
             }
             mir::Rvalue::Aggregate(kind, ops) => {
+                if let mir::AggregateKind::RawPtr(..) = &**kind {
+                    let (a, b, b_off) = common::layout_scalar_pair(layout).unwrap_or_else(|| {
+                        self.fatal("qbe-mbt: RawPtr aggregate without a pair layout")
+                    });
+                    let a_ty = common::scalar_to_qbe_type(self.tcx, a);
+                    let b_ty = common::scalar_to_qbe_type(self.tcx, b);
+                    let mut it = ops.iter();
+                    let data = self.operand_scalar(it.next().unwrap());
+                    self.store_typed(dst.clone(), a_ty, data);
+                    if let Some(meta_op) = it.next() {
+                        let meta = self.operand_scalar(meta_op);
+                        let dst_b = self.add_off(dst, b_off.bytes());
+                        self.store_typed(dst_b, b_ty, meta);
+                    }
+                    return;
+                }
                 let field_layout = match &**kind {
                     mir::AggregateKind::Array(..)
                     | mir::AggregateKind::Tuple
@@ -1026,7 +2353,10 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     };
                     let field_addr = self.add_off(dst.clone(), off);
                     let operand_ty = self.operand_ty(op);
-                    if common::ty_scalar_qbe_type(self.tcx, operand_ty).is_some() {
+                    if self.is_i128_ty(operand_ty) {
+                        let src = self.operand_i128(op);
+                        self.copy_place(field_addr, src, 16);
+                    } else if common::ty_scalar_qbe_type(self.tcx, operand_ty).is_some() {
                         let v = self.operand_scalar(op);
                         self.store_typed(field_addr, self.qbe_type_of(operand_ty), v);
                     } else {
@@ -1273,6 +2603,9 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
     fn codegen_discriminant(&mut self, place: Place<'tcx>, dest_ty: Ty<'tcx>) -> QbeValue {
         let (addr, ty) = self.place_addr(place);
         let layout = self.layout_of(ty);
+        if layout.is_uninhabited() {
+            return QbeValue::Int(0);
+        }
         let dest_qbe = self.qbe_type_of(dest_ty);
         if dest_qbe == QbeType::I128 {
             self.fatal("qbe-mbt: i128 discriminants are not implemented yet (M3)");
@@ -1297,6 +2630,85 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 let tag_qbe = common::scalar_to_qbe_type(self.tcx, *tag);
                 let tag_off = layout.fields.offset(tag_field.index()).bytes();
                 let tag_addr = self.add_off(addr, tag_off);
+                if tag_qbe == QbeType::I128 {
+                    let (lo, hi) = self.load_i128(tag_addr);
+                    return match tag_encoding {
+                        rustc_abi::TagEncoding::Direct => {
+                            cast::int_to_int(self.f, lo, QbeType::I64, dest_qbe, false)
+                        }
+                        rustc_abi::TagEncoding::Niche {
+                            untagged_variant,
+                            niche_variants,
+                            niche_start,
+                        } => {
+                            if dest_qbe == QbeType::I128 {
+                                self.fatal("qbe-mbt: i128 enum discriminants are not implemented");
+                            }
+                            let ns_lo = QbeValue::Int(*niche_start as u64 as i64);
+                            let ns_hi = QbeValue::Int((*niche_start >> 64) as u64 as i64);
+                            let rel_lo =
+                                self.f
+                                    .emit_bin("sub", QbeType::I64, lo.clone(), ns_lo.clone());
+                            let borrow = self.f.emit_bin("cultl", QbeType::I32, lo, ns_lo);
+                            let borrow = self.bool_l(borrow);
+                            let hi0 = self.f.emit_bin("sub", QbeType::I64, hi.clone(), ns_hi);
+                            let rel_hi = self.f.emit_bin("sub", QbeType::I64, hi0, borrow);
+                            let relative_max =
+                                niche_variants.last.as_u32() - niche_variants.start.as_u32();
+                            let is_niche = if relative_max == 0 {
+                                let a = self.f.emit_bin(
+                                    "ceql",
+                                    QbeType::I32,
+                                    rel_lo.clone(),
+                                    QbeValue::Int(0),
+                                );
+                                let b = self.f.emit_bin(
+                                    "ceql",
+                                    QbeType::I32,
+                                    rel_hi.clone(),
+                                    QbeValue::Int(0),
+                                );
+                                self.f.emit_bin("and", QbeType::I32, a, b)
+                            } else {
+                                self.i128_cmp_flag(
+                                    mir::BinOp::Le,
+                                    rel_lo.clone(),
+                                    rel_hi.clone(),
+                                    QbeValue::Int(relative_max as i64),
+                                    QbeValue::Int(0),
+                                    false,
+                                )
+                            };
+                            let niche_blk = self.f.new_block();
+                            let untagged_blk = self.f.new_block();
+                            let merge_blk = self.f.new_block();
+                            self.f.jnz(is_niche, niche_blk, untagged_blk);
+
+                            self.f.switch_to_block(niche_blk);
+                            let tagged = self.f.emit_bin(
+                                "add",
+                                QbeType::I64,
+                                rel_lo,
+                                QbeValue::Int(niche_variants.start.as_u32() as i64),
+                            );
+                            let tagged =
+                                cast::int_to_int(self.f, tagged, QbeType::I64, dest_qbe, false);
+                            let tagged = self.f.emit_un("copy", dest_qbe, tagged);
+                            self.f.jmp(merge_blk);
+
+                            self.f.switch_to_block(untagged_blk);
+                            let untagged = QbeValue::Int(untagged_variant.as_u32() as i64);
+                            let untagged = self.f.emit_un("copy", dest_qbe, untagged);
+                            self.f.jmp(merge_blk);
+
+                            self.f.switch_to_block(merge_blk);
+                            self.f.emit_phi(
+                                dest_qbe,
+                                &[(niche_blk, tagged), (untagged_blk, untagged)],
+                            )
+                        }
+                    };
+                }
                 let tag_val = self.load_typed(tag_addr, tag_qbe);
                 match tag_encoding {
                     rustc_abi::TagEncoding::Direct => {
@@ -1417,13 +2829,21 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         rel as u128 + *niche_start
                     }
                 };
-                let mask: u128 = match tag_qbe {
-                    QbeType::I8 => 0xFF,
-                    QbeType::I16 => 0xFFFF,
-                    QbeType::I32 => 0xFFFF_FFFF,
-                    _ => u64::MAX as u128,
-                };
-                self.store_typed(tag_addr, tag_qbe, QbeValue::Int((value & mask) as i64));
+                if tag_qbe == QbeType::I128 {
+                    self.store_i128(
+                        tag_addr,
+                        QbeValue::Int(value as u64 as i64),
+                        QbeValue::Int((value >> 64) as u64 as i64),
+                    );
+                } else {
+                    let mask: u128 = match tag_qbe {
+                        QbeType::I8 => 0xFF,
+                        QbeType::I16 => 0xFFFF,
+                        QbeType::I32 => 0xFFFF_FFFF,
+                        _ => u64::MAX as u128,
+                    };
+                    self.store_typed(tag_addr, tag_qbe, QbeValue::Int((value & mask) as i64));
+                }
             }
         }
     }
@@ -1517,9 +2937,12 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 // codegen_aggregate_assign.
                 self.fatal("qbe-mbt: Rvalue::Aggregate reached the scalar path (M2)");
             }
-            mir::Rvalue::ThreadLocalRef(_) => {
-                // FIXME(qbe-mbt): thread-local statics need QBE thread data (M4).
-                self.fatal("qbe-mbt: thread-local references are not implemented yet (M4)");
+            mir::Rvalue::ThreadLocalRef(def_id) => {
+                // FIXME(qbe-mbt): QBE's Apple TLS support is not ported to the
+                // direct object writer yet (M4). This lowers thread-local
+                // statics to ordinary globals, which is only correct for
+                // single-threaded programs. Tracked in docs/limitations.md.
+                QbeValue::Global(self.consts.add_static(self.tcx, *def_id))
             }
             mir::Rvalue::Discriminant(place) => self.codegen_discriminant(*place, target_ty),
             mir::Rvalue::WrapUnsafeBinder(op, _ty) => self.operand_scalar(op),
@@ -1546,7 +2969,10 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 Operand::Copy(place) | Operand::Move(place) => *place,
                 _ => self.fatal("qbe-mbt: PtrMetadata on a non-place operand"),
             };
-            let (addr, ty) = self.place_addr(place);
+            let (addr, ty, meta) = self.place_parts(place);
+            if let Some(meta) = meta {
+                return meta;
+            }
             let layout = self.layout_of(ty);
             let (_a, _b, b_off) = common::layout_scalar_pair(layout).unwrap_or_else(|| {
                 self.fatal(format!("qbe-mbt: PtrMetadata on non-pair type {ty}"))
@@ -1579,6 +3005,55 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
     ) -> QbeValue {
         let to_ty = self.monomorphize(to_ty);
         let from_ty = self.operand_ty(op);
+        if matches!(
+            kind,
+            mir::CastKind::Transmute | mir::CastKind::BoxDerefTransmute
+        ) {
+            let from_layout = self.layout_of(from_ty);
+            let to_layout = self.layout_of(to_ty);
+            if common::layout_scalar(from_layout).is_none()
+                && common::layout_scalar(to_layout).is_some()
+                && from_layout.size == to_layout.size
+                && to_layout.size.bytes() <= 8
+            {
+                let place = match op {
+                    Operand::Copy(place) | Operand::Move(place) => *place,
+                    _ => self.fatal("qbe-mbt: transmute of a constant aggregate"),
+                };
+                let (addr, _ty) = self.place_addr(place);
+                let to_qbe = self.qbe_type_of(to_ty);
+                return self.load_typed(addr, to_qbe);
+            }
+        }
+        if self.is_i128_ty(from_ty) {
+            let src = self.operand_i128(op);
+            let (lo, hi) = self.load_i128(src);
+            return match kind {
+                mir::CastKind::IntToInt => {
+                    if matches!(to_ty.kind(), ty::Bool) {
+                        let or = self.f.emit_bin("or", QbeType::I64, lo, hi);
+                        self.f.emit_bin("cnel", QbeType::I32, or, QbeValue::Int(0))
+                    } else {
+                        let to = self.qbe_type_of(to_ty);
+                        cast::int_to_int(self.f, lo, QbeType::I64, to, true)
+                    }
+                }
+                mir::CastKind::IntToFloat | mir::CastKind::FloatToFloat => self.i128_to_float(
+                    lo,
+                    hi,
+                    common::ty_is_signed(from_ty),
+                    self.qbe_type_of(to_ty),
+                ),
+                mir::CastKind::PtrToPtr
+                | mir::CastKind::FnPtrToPtr
+                | mir::CastKind::Subtype
+                | mir::CastKind::Transmute
+                | mir::CastKind::PointerExposeProvenance => lo,
+                other => self.fatal(format!(
+                    "qbe-mbt: unsupported cast from i128 to {to_ty} ({other:?})"
+                )),
+            };
+        }
         // A fat pointer cast to a thin pointer keeps only the data half.
         if matches!(
             kind,
@@ -1703,6 +3178,40 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         target_ty: Ty<'tcx>,
     ) -> QbeValue {
         let operand_ty = self.operand_ty(a);
+        if self.is_i128_ty(operand_ty) {
+            let signed = common::ty_is_signed(operand_ty);
+            let a_addr = self.operand_i128(a);
+            let b_addr = self.operand_i128(b);
+            let (a_lo, a_hi) = self.load_i128(a_addr);
+            let (b_lo, b_hi) = self.load_i128(b_addr);
+            match op {
+                mir::BinOp::Eq
+                | mir::BinOp::Ne
+                | mir::BinOp::Lt
+                | mir::BinOp::Le
+                | mir::BinOp::Gt
+                | mir::BinOp::Ge => {
+                    return self.i128_cmp_flag(op, a_lo, a_hi, b_lo, b_hi, signed);
+                }
+                mir::BinOp::Cmp => {
+                    let lt = self.i128_cmp_flag(
+                        mir::BinOp::Lt,
+                        a_lo.clone(),
+                        a_hi.clone(),
+                        b_lo.clone(),
+                        b_hi.clone(),
+                        signed,
+                    );
+                    let gt = self.i128_cmp_flag(mir::BinOp::Gt, a_lo, a_hi, b_lo, b_hi, signed);
+                    let diff = self.f.emit_bin("sub", QbeType::I32, gt, lt);
+                    let to = self.qbe_type_of(target_ty);
+                    return cast::truncate_int(self.f, diff, QbeType::I32, to);
+                }
+                other => self.fatal(format!(
+                    "qbe-mbt: i128 binary op {other:?} outside an i128 assignment"
+                )),
+            }
+        }
         let va = self.operand_scalar(a);
         let vb = self.operand_scalar(b);
         let qbe_ty = self.qbe_type_of(operand_ty);
@@ -1783,15 +3292,11 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         cast::canon_to_w(self.f, va, qbe_ty, signed)
                     }
                 };
-                let b_w = if self.wide_ty(qbe_ty) == QbeType::I64 {
-                    cast::truncate_int(
-                        self.f,
-                        vb,
-                        self.qbe_type_of(self.operand_ty(b)),
-                        QbeType::I32,
-                    )
+                let rhs_ty = self.qbe_type_of(self.operand_ty(b));
+                let b_w = if rhs_ty == QbeType::I64 || rhs_ty == QbeType::Ptr {
+                    cast::truncate_int(self.f, vb, rhs_ty, QbeType::I32)
                 } else {
-                    cast::canon_to_w(self.f, vb, self.qbe_type_of(self.operand_ty(b)), false)
+                    cast::canon_to_w(self.f, vb, rhs_ty, false)
                 };
                 // Rust masks the shift amount to the operand width.
                 let mask = QbeValue::Int((width - 1) as i64);
@@ -2048,16 +3553,28 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     // A type without drop glue needs no code.
                 } else {
                     let fn_abi = common::fn_abi_of_instance(self.tcx, drop_instance);
-                    let sig = abi::signature(self.tcx, fn_abi);
                     let name = self.tcx.symbol_name(drop_instance).name.to_string();
-                    let (addr, _) = self.place_addr(*place);
-                    if sig.sret || sig.params.len() != 1 {
+                    let (addr, _ty, meta) = self.place_parts(*place);
+                    if fn_abi.args.len() != 1 || abi::ret_is_indirect(fn_abi) {
                         self.fatal(format!(
                             "qbe-mbt: unexpected drop glue signature for {ty}: {fn_abi:?}"
                         ));
                     }
-                    let arg_ty = sig.params[0].1;
-                    self.f.emit_call(&name, sig.ret, &[(arg_ty, addr)]);
+                    let arg = match crate::abi::arg_mode(self.tcx, &fn_abi.args[0]) {
+                        QbeArgMode::Ignore => Vec::new(),
+                        QbeArgMode::Direct(t) => vec![(t, addr)],
+                        QbeArgMode::Pair(a, b, _off) => {
+                            let meta = meta.unwrap_or_else(|| {
+                                self.fatal("qbe-mbt: drop glue fat pointer without metadata")
+                            });
+                            vec![(a, addr), (b, meta)]
+                        }
+                        QbeArgMode::Indirect => vec![(QbeType::Ptr, addr)],
+                        QbeArgMode::Cast { .. } => self
+                            .fatal("qbe-mbt: Cast drop glue argument is not implemented yet (M4)"),
+                    };
+                    let ret = abi::ret_mode(self.tcx, fn_abi);
+                    self.f.emit_call(&name, ret, &arg);
                 }
                 let b = self.blocks[target.index()];
                 self.f.jmp(b);
@@ -2123,6 +3640,511 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         }
     }
 
+    fn operand_metadata(&mut self, op: &Operand<'tcx>) -> QbeValue {
+        match op {
+            Operand::Copy(place) | Operand::Move(place) => {
+                let (addr, ty, meta) = self.place_parts(*place);
+                if let Some(meta) = meta {
+                    return meta;
+                }
+                let layout = self.layout_of(ty);
+                let (_a, _b, b_off) = common::layout_scalar_pair(layout).unwrap_or_else(|| {
+                    self.fatal(format!("qbe-mbt: metadata of non-fat pointer {ty}"))
+                });
+                let md_addr = self.add_off(addr, b_off.bytes());
+                self.load_typed(md_addr, QbeType::Ptr)
+            }
+            Operand::Constant(c) => {
+                let ty = self.monomorphize(c.const_).ty();
+                let layout = self.layout_of(ty);
+                let (_a, _b, b_off) = common::layout_scalar_pair(layout).unwrap_or_else(|| {
+                    self.fatal(format!("qbe-mbt: metadata of non-fat pointer {ty}"))
+                });
+                let tmp = self.f.emit_alloc(layout.size.bytes(), layout.align.bytes());
+                let v = self.operand_pair(op, QbeType::Ptr, QbeType::Ptr, b_off);
+                self.store_typed(tmp.clone(), QbeType::Ptr, v.0);
+                let addr_b = self.add_off(tmp, b_off.bytes());
+                self.store_typed(addr_b.clone(), QbeType::Ptr, v.1);
+                self.load_typed(addr_b, QbeType::Ptr)
+            }
+            _ => self.fatal("qbe-mbt: metadata of a RuntimeChecks operand"),
+        }
+    }
+
+    fn codegen_intrinsic(
+        &mut self,
+        name: &str,
+        args: &[Operand<'tcx>],
+        destination: Place<'tcx>,
+        target: Option<BasicBlock>,
+        span: Span,
+    ) {
+        let mut write = |this: &mut Self, value: QbeValue| {
+            this.write_place(destination, value);
+        };
+        match name {
+            "size_of_val" | "min_align_of_val" | "align_of_val" => {
+                let ptr_ty = self.operand_ty(&args[0]);
+                let pointee = match ptr_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: {name} on non-pointer type {other:?}")),
+                };
+                let layout = self.layout_of(pointee);
+                let is_size = name == "size_of_val";
+                let value = if !is_size {
+                    // Alignment does not depend on the value's length.
+                    QbeValue::Int(layout.align.bytes() as i64)
+                } else if layout.is_sized() {
+                    QbeValue::Int(layout.size.bytes() as i64)
+                } else {
+                    let meta = self.operand_metadata(&args[0]);
+                    match pointee.kind() {
+                        ty::Str => meta,
+                        ty::Slice(elem) => {
+                            let elem_layout = self.layout_of(*elem);
+                            self.f.emit_bin(
+                                "mul",
+                                QbeType::I64,
+                                meta,
+                                QbeValue::Int(elem_layout.size.bytes() as i64),
+                            )
+                        }
+                        ty::Dynamic(..) => {
+                            let addr = self.add_off(meta, 8);
+                            self.load_typed(addr, QbeType::I64)
+                        }
+                        _ => {
+                            let tail = self.tcx.struct_tail_for_codegen(
+                                pointee,
+                                ty::TypingEnv::fully_monomorphized(),
+                            );
+                            match tail.kind() {
+                                ty::Slice(elem) => {
+                                    let elem_layout = self.layout_of(*elem);
+                                    let off =
+                                        layout.fields.offset(layout.fields.count() - 1).bytes();
+                                    let len = self.f.emit_bin(
+                                        "mul",
+                                        QbeType::I64,
+                                        meta,
+                                        QbeValue::Int(elem_layout.size.bytes() as i64),
+                                    );
+                                    self.f.emit_bin(
+                                        "add",
+                                        QbeType::I64,
+                                        QbeValue::Int(off as i64),
+                                        len,
+                                    )
+                                }
+                                ty::Dynamic(..) => {
+                                    let addr = self.add_off(meta, 8);
+                                    self.load_typed(addr, QbeType::I64)
+                                }
+                                other => self
+                                    .fatal(format!("qbe-mbt: {name} on unsized pointee {other:?}")),
+                            }
+                        }
+                    }
+                };
+                write(self, value);
+            }
+            "vtable_size" | "vtable_align" => {
+                let vtable = self.operand_scalar(&args[0]);
+                let off = if name == "vtable_size" { 8 } else { 16 };
+                let addr = self.add_off(vtable, off);
+                let value = self.load_typed(addr, QbeType::I64);
+                write(self, value);
+            }
+            "ptr_metadata" => {
+                let meta = self.operand_metadata(&args[0]);
+                write(self, meta);
+            }
+            "select" | "select_unpredictable" => {
+                let ty = self.operand_ty(&args[1]);
+                let qbe_ty = self.qbe_type_of(ty);
+                let cond = self.operand_scalar(&args[0]);
+                let va = self.operand_scalar(&args[1]);
+                let vb = self.operand_scalar(&args[2]);
+                let then_blk = self.f.new_block();
+                let else_blk = self.f.new_block();
+                let merge_blk = self.f.new_block();
+                self.f.jnz(cond, then_blk, else_blk);
+                self.f.switch_to_block(then_blk);
+                let va = self.f.emit_un("copy", qbe_ty, va);
+                self.f.jmp(merge_blk);
+                self.f.switch_to_block(else_blk);
+                let vb = self.f.emit_un("copy", qbe_ty, vb);
+                self.f.jmp(merge_blk);
+                self.f.switch_to_block(merge_blk);
+                let v = self.f.emit_phi(qbe_ty, &[(then_blk, va), (else_blk, vb)]);
+                write(self, v);
+            }
+            "likely" | "unlikely" => {
+                let v = self.operand_scalar(&args[0]);
+                write(self, v);
+            }
+            "copy" => {
+                let ptr_ty = self.operand_ty(&args[0]);
+                let pointee = match ptr_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: copy on {other:?}")),
+                };
+                let size = self.layout_of(pointee).size.bytes();
+                let count = self.operand_scalar(&args[2]);
+                let bytes = self
+                    .f
+                    .emit_bin("mul", QbeType::I64, count, QbeValue::Int(size as i64));
+                let dst = self.operand_scalar(&args[1]);
+                let src = self.operand_scalar(&args[0]);
+                self.f.emit_call(
+                    "memmove",
+                    None,
+                    &[
+                        (QbeType::Ptr, dst),
+                        (QbeType::Ptr, src),
+                        (QbeType::I64, bytes),
+                    ],
+                );
+            }
+            "copy_nonoverlapping" => {
+                let ptr_ty = self.operand_ty(&args[0]);
+                let pointee = match ptr_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: copy_nonoverlapping on {other:?}")),
+                };
+                let size = self.layout_of(pointee).size.bytes();
+                let count = self.operand_scalar(&args[2]);
+                let bytes = self
+                    .f
+                    .emit_bin("mul", QbeType::I64, count, QbeValue::Int(size as i64));
+                let dst = self.operand_scalar(&args[1]);
+                let src = self.operand_scalar(&args[0]);
+                self.f.emit_call(
+                    "memcpy",
+                    None,
+                    &[
+                        (QbeType::Ptr, dst),
+                        (QbeType::Ptr, src),
+                        (QbeType::I64, bytes),
+                    ],
+                );
+            }
+            "typed_swap_nonoverlapping" => {
+                let ptr_ty = self.operand_ty(&args[0]);
+                let pointee = match ptr_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: typed_swap_nonoverlapping on {other:?}")),
+                };
+                let layout = self.layout_of(pointee);
+                let size = layout.size.bytes();
+                let tmp = self.f.emit_alloc(size, layout.align.bytes());
+                let x = self.operand_scalar(&args[0]);
+                let y = self.operand_scalar(&args[1]);
+                self.f.emit_call(
+                    "memcpy",
+                    None,
+                    &[
+                        (QbeType::Ptr, tmp.clone()),
+                        (QbeType::Ptr, x.clone()),
+                        (QbeType::I64, QbeValue::Int(size as i64)),
+                    ],
+                );
+                self.f.emit_call(
+                    "memcpy",
+                    None,
+                    &[
+                        (QbeType::Ptr, x),
+                        (QbeType::Ptr, y.clone()),
+                        (QbeType::I64, QbeValue::Int(size as i64)),
+                    ],
+                );
+                self.f.emit_call(
+                    "memcpy",
+                    None,
+                    &[
+                        (QbeType::Ptr, y),
+                        (QbeType::Ptr, tmp),
+                        (QbeType::I64, QbeValue::Int(size as i64)),
+                    ],
+                );
+            }
+            "write_bytes" => {
+                let ptr_ty = self.operand_ty(&args[0]);
+                let pointee = match ptr_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: write_bytes on {other:?}")),
+                };
+                let size = self.layout_of(pointee).size.bytes();
+                let count = self.operand_scalar(&args[2]);
+                let bytes = self
+                    .f
+                    .emit_bin("mul", QbeType::I64, count, QbeValue::Int(size as i64));
+                let dst = self.operand_scalar(&args[0]);
+                let val = self.operand_scalar(&args[1]);
+                self.f.emit_call(
+                    "memset",
+                    None,
+                    &[
+                        (QbeType::Ptr, dst),
+                        (QbeType::I32, val),
+                        (QbeType::I64, bytes),
+                    ],
+                );
+            }
+            "volatile_load" => {
+                let ptr_ty = self.operand_ty(&args[0]);
+                let pointee = match ptr_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: volatile_load on {other:?}")),
+                };
+                let addr = self.operand_scalar(&args[0]);
+                let value = self.load_typed(addr, self.qbe_type_of(pointee));
+                write(self, value);
+            }
+            "volatile_store" => {
+                let ptr_ty = self.operand_ty(&args[0]);
+                let pointee = match ptr_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: volatile_store on {other:?}")),
+                };
+                let addr = self.operand_scalar(&args[0]);
+                let val = self.operand_scalar(&args[1]);
+                self.store_typed(addr, self.qbe_type_of(pointee), val);
+            }
+            "abort" => {
+                self.f.emit_call("abort", None, &[]);
+            }
+            "unreachable" => {
+                self.f.emit_void0("hlt");
+            }
+            "black_box" => {
+                let ty = self.operand_ty(&args[0]);
+                if common::layout_scalar(self.layout_of(ty)).is_some() {
+                    let v = self.operand_scalar(&args[0]);
+                    write(self, v);
+                } else {
+                    let place = match &args[0] {
+                        Operand::Copy(place) | Operand::Move(place) => *place,
+                        _ => self.fatal("qbe-mbt: black_box of a constant aggregate"),
+                    };
+                    let (src, ty) = self.place_addr(place);
+                    let size = self.layout_of(ty).size.bytes();
+                    let (dst_addr, _) = self.place_addr(destination);
+                    self.copy_place(dst_addr, src, size);
+                }
+            }
+            "assume"
+            | "assert_zero_valid"
+            | "assert_mem_uninitialized_valid"
+            | "assert_inhabited" => {}
+            _ => self.tcx.sess.dcx().span_fatal(
+                span,
+                format!("qbe-mbt: intrinsic {name} is not lowered yet"),
+            ),
+        }
+        match target {
+            Some(t) => {
+                let b = self.blocks[t.index()];
+                self.f.jmp(b);
+            }
+            None => self.f.emit_void0("hlt"),
+        }
+    }
+
+    fn codegen_virtual_call(
+        &mut self,
+        fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
+        instance: Instance<'tcx>,
+        args: &[Operand<'tcx>],
+        destination: Place<'tcx>,
+        target: Option<BasicBlock>,
+        span: Span,
+    ) {
+        let ty::InstanceKind::Virtual(_def_id, idx) = instance.def else {
+            unreachable!()
+        };
+        let rust_call_shape = args.len() == 2
+            && matches!(self.operand_ty(&args[1]).kind(), ty::Tuple(_))
+            && match self.operand_ty(&args[1]).kind() {
+                ty::Tuple(tys) => fn_abi.args.len() == 1 + tys.len(),
+                _ => false,
+            };
+        if args.is_empty() || (fn_abi.args.len() != args.len() && !rust_call_shape) {
+            self.tcx.sess.dcx().span_fatal(
+                span,
+                format!(
+                    "qbe-mbt: unsupported virtual call argument shape for {:?}: abi_args={} mir_args={} arg_tys={:?} abi_tys={:?}",
+                    instance.def,
+                    fn_abi.args.len(),
+                    args.len(),
+                    args.iter().map(|op| self.operand_ty(op).to_string()).collect::<Vec<_>>(),
+                    fn_abi.args.iter().map(|a| a.layout.ty.to_string()).collect::<Vec<_>>()
+                ),
+            );
+        }
+        let recv_place = match &args[0] {
+            Operand::Copy(place) | Operand::Move(place) => *place,
+            _ => self.fatal("qbe-mbt: virtual call receiver is not a place"),
+        };
+        let (recv_addr, recv_ty) = self.place_addr(recv_place);
+        let recv_layout = self.layout_of(recv_ty);
+        let (data, vtable) = if common::layout_scalar_pair(recv_layout).is_some() {
+            let data = self.load_typed(recv_addr.clone(), QbeType::Ptr);
+            let meta_addr = self.add_off(recv_addr, 8);
+            let vtable = self.load_typed(meta_addr, QbeType::Ptr);
+            (data, vtable)
+        } else {
+            self.fatal(format!(
+                "qbe-mbt: virtual call receiver of type {recv_ty} is not a fat pointer (M4)"
+            ));
+        };
+        let entry = self.add_off(vtable, idx as u64 * 8);
+        let method = self.load_typed(entry, QbeType::Ptr);
+
+        let ret = abi::ret_mode(self.tcx, fn_abi);
+        let sret = abi::ret_is_indirect(fn_abi);
+        let mut call_args: Vec<(QbeType, QbeValue)> = Vec::new();
+        if sret {
+            let (dest_addr, _ty) = self.place_addr(destination);
+            call_args.push((QbeType::Ptr, dest_addr));
+        }
+        call_args.push((QbeType::Ptr, data));
+        let rust_call_flat =
+            args.len() == 2 && matches!(self.operand_ty(&args[1]).kind(), ty::Tuple(_)) && {
+                let tys = match self.operand_ty(&args[1]).kind() {
+                    ty::Tuple(tys) => *tys,
+                    _ => unreachable!(),
+                };
+                fn_abi.args.len() == 1 + tys.len()
+            };
+        if rust_call_flat {
+            let tys = match self.operand_ty(&args[1]).kind() {
+                ty::Tuple(tys) => *tys,
+                _ => unreachable!(),
+            };
+            let tuple_ty = self.operand_ty(&args[1]);
+            if !self.layout_of(tuple_ty).is_zst() {
+                let tuple_place = match &args[1] {
+                    Operand::Copy(place) | Operand::Move(place) => *place,
+                    _ => self.fatal("qbe-mbt: virtual RustCall with a constant tuple"),
+                };
+                let (tuple_addr, tuple_ty) = self.place_addr(tuple_place);
+                let tuple_layout = self.layout_of(tuple_ty);
+                for (j, _field_ty) in tys.iter().enumerate() {
+                    let f_addr =
+                        self.add_off(tuple_addr.clone(), tuple_layout.fields.offset(j).bytes());
+                    match crate::abi::arg_mode(self.tcx, &fn_abi.args[1 + j]) {
+                        QbeArgMode::Ignore => {}
+                        QbeArgMode::Direct(t) => {
+                            let v = self.load_typed(f_addr, t);
+                            call_args.push((t, v));
+                        }
+                        QbeArgMode::Pair(a, b, off) => {
+                            let va = self.load_typed(f_addr.clone(), a);
+                            let addr_b = self.add_off(f_addr, off.bytes());
+                            let vb = self.load_typed(addr_b, b);
+                            call_args.push((a, va));
+                            call_args.push((b, vb));
+                        }
+                        QbeArgMode::Indirect => call_args.push((QbeType::Ptr, f_addr)),
+                        QbeArgMode::Cast {
+                            unit,
+                            unit_size,
+                            count,
+                            base_offset,
+                        } => {
+                            for i in 0..count {
+                                let addr = self
+                                    .add_off(f_addr.clone(), base_offset + i as u64 * unit_size);
+                                let v = self.load_cast_reg(addr, unit, unit_size);
+                                call_args.push((unit, v));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !rust_call_flat {
+            for (arg_abi, op) in fn_abi.args.iter().skip(1).zip(args.iter().skip(1)) {
+                match crate::abi::arg_mode(self.tcx, arg_abi) {
+                    QbeArgMode::Ignore => {}
+                    QbeArgMode::Direct(t) => {
+                        let v = self.operand_scalar(op);
+                        call_args.push((t, v));
+                    }
+                    QbeArgMode::Pair(a, b, off) => {
+                        let (va, vb) = self.operand_pair(op, a, b, off);
+                        call_args.push((a, va));
+                        call_args.push((b, vb));
+                    }
+                    QbeArgMode::Indirect => {
+                        let place = match op {
+                            Operand::Move(place) => *place,
+                            Operand::Copy(place) => {
+                                let (src, src_ty) = self.place_addr(*place);
+                                let layout = self.layout_of(src_ty);
+                                let tmp = self.f.emit_alloc(
+                                    layout.size.bytes().max(1),
+                                    layout.align.bytes().max(1),
+                                );
+                                self.copy_place(tmp.clone(), src, layout.size.bytes());
+                                call_args.push((QbeType::Ptr, tmp));
+                                continue;
+                            }
+                            _ => self.fatal(
+                                "qbe-mbt: virtual call indirect argument from a constant (M4)",
+                            ),
+                        };
+                        let (addr, _ty) = self.place_addr(place);
+                        call_args.push((QbeType::Ptr, addr));
+                    }
+                    QbeArgMode::Cast {
+                        unit,
+                        unit_size,
+                        count,
+                        base_offset,
+                    } => {
+                        let base = match op {
+                            Operand::Copy(place) | Operand::Move(place) => {
+                                self.place_addr(*place).0
+                            }
+                            _ => self.fatal("qbe-mbt: virtual call cast argument from a constant"),
+                        };
+                        for i in 0..count {
+                            let off = base_offset + i as u64 * unit_size;
+                            let addr = self.add_off(base.clone(), off);
+                            let v = self.load_cast_reg(addr, unit, unit_size);
+                            call_args.push((unit, v));
+                        }
+                    }
+                }
+            }
+        }
+        let result = self.f.emit_call_indirect(method, ret, &call_args);
+        if !sret {
+            if let Some(result) = result {
+                let dest_ty = self.place_ty(destination);
+                if !self.layout_of(dest_ty).is_zst() {
+                    if let Some((unit, unit_size, offset)) = abi::cast_return_info(self.tcx, fn_abi)
+                    {
+                        let (addr, _ty) = self.place_addr(destination);
+                        let addr = self.add_off(addr, offset);
+                        self.store_cast_reg(addr, unit, unit_size, result);
+                    } else {
+                        self.write_place(destination, result);
+                    }
+                }
+            }
+        }
+        match target {
+            Some(t) => {
+                let b = self.blocks[t.index()];
+                self.f.jmp(b);
+            }
+            None => self.f.emit_void0("hlt"),
+        }
+    }
+
     /// Types of MIR call arguments beyond the callee signature inputs. These
     /// are closure environments, passed as extra ABI arguments (RustCall).
     fn call_extra_args(&self, args: &[Operand<'tcx>], inputs: usize) -> &'tcx ty::List<Ty<'tcx>> {
@@ -2143,7 +4165,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         span: Span,
     ) {
         let callee_ty = self.operand_ty(func);
-        let (fn_abi, direct_name, callee_value) = match callee_ty.kind() {
+        let (fn_abi, direct_name, callee_value, instance_opt) = match callee_ty.kind() {
             ty::FnDef(def_id, fn_args) => {
                 let instance = ty::Instance::expect_resolve(
                     self.tcx,
@@ -2154,6 +4176,11 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         .unwrap_or_else(|| bug!("qbe-mbt: bound FnDef args in monomorphic MIR")),
                     span,
                 );
+                if let ty::InstanceKind::Intrinsic(def_id) = instance.def {
+                    let name = self.tcx.item_name(def_id).to_string();
+                    self.codegen_intrinsic(&name, args, destination, target, span);
+                    return;
+                }
                 let sig = callee_ty.fn_sig(self.tcx).skip_binder();
                 let extra = self.call_extra_args(args, sig.inputs().len());
                 let abi = common::FullyMonomorphizedLayoutCx(self.tcx)
@@ -2162,6 +4189,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     abi,
                     Some(self.tcx.symbol_name(instance).name.to_string()),
                     None,
+                    Some(instance),
                 )
             }
             ty::FnPtr(..) => {
@@ -2171,13 +4199,19 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 let abi =
                     common::FullyMonomorphizedLayoutCx(self.tcx).fn_abi_of_fn_ptr(poly, extra);
                 let value = self.operand_scalar(func);
-                (abi, None, Some(value))
+                (abi, None, Some(value), None)
             }
             other => self.tcx.sess.dcx().span_fatal(
                 span,
                 format!("qbe-mbt: unsupported call target type {other:?}"),
             ),
         };
+        if let Some(instance) = instance_opt
+            && matches!(instance.def, ty::InstanceKind::Virtual(..))
+        {
+            self.codegen_virtual_call(fn_abi, instance, args, destination, target, span);
+            return;
+        }
         let callee_sig = callee_ty.fn_sig(self.tcx);
         let rust_call = callee_sig.skip_binder().abi() == rustc_abi::ExternAbi::RustCall;
 
@@ -2270,6 +4304,28 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             match crate::abi::arg_mode(self.tcx, arg_abi) {
                 QbeArgMode::Ignore => {}
                 QbeArgMode::Direct(t) => {
+                    let src_ty = match operand_src {
+                        Some(op) => self.operand_ty(op),
+                        None => field_info.as_ref().unwrap().1,
+                    };
+                    if common::ty_scalar_qbe_type(self.tcx, src_ty).is_none() {
+                        self.fatal(format!(
+                            "qbe-mbt: Direct arg {} mode {:?} abi_layout={} source type {} in call to {:?} from {}; inst={:?} conv={:?}; rust_call={}, flat_len={}, abi_args={}, callee_ty={:?}, arg_tys={:?}",
+                            idx,
+                            arg_abi.mode,
+                            arg_abi.layout.ty,
+                            src_ty,
+                            direct_name,
+                            self.tcx.def_path_str(self.instance.def_id()),
+                            instance_opt.map(|i| i.def),
+                            fn_abi.conv,
+                            rust_call,
+                            flat_len,
+                            fn_abi.args.len(),
+                            callee_ty,
+                            args.iter().map(|op| self.operand_ty(op).to_string()).collect::<Vec<_>>()
+                        ));
+                    }
                     let v = match operand_src {
                         Some(op) => self.operand_scalar(op),
                         None => {
@@ -2337,12 +4393,66 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                                     call_args.push((QbeType::Ptr, tmp));
                                     continue;
                                 }
-                                Operand::Constant(_) => self.fatal(
-                                    "qbe-mbt: indirect call argument from a constant is not implemented yet (M2)",
-                                ),
-                                Operand::RuntimeChecks(_) => self.fatal(
-                                    "qbe-mbt: indirect call argument from RuntimeChecks",
-                                ),
+                                Operand::Constant(c) => {
+                                    let ty = self.operand_ty(op);
+                                    if self.is_i128_ty(ty) {
+                                        let addr = self.operand_i128(op);
+                                        call_args.push((QbeType::Ptr, addr));
+                                        continue;
+                                    }
+                                    let typing_env = ty::TypingEnv::fully_monomorphized();
+                                    let konst = self.monomorphize(c.const_);
+                                    let cv = konst
+                                        .eval(self.tcx, typing_env, c.span)
+                                        .unwrap_or_else(|err| {
+                                            self.tcx.sess.dcx().span_fatal(
+                                                c.span,
+                                                format!(
+                                                    "qbe-mbt: constant evaluation failed: {err:?}"
+                                                ),
+                                            )
+                                        });
+                                    let addr = match cv {
+                                        ConstValue::Indirect { alloc_id, offset } => {
+                                            let base = QbeValue::Global(
+                                                self.consts.add_alloc(alloc_id),
+                                            );
+                                            if offset.bytes() == 0 {
+                                                base
+                                            } else {
+                                                self.f.emit_bin(
+                                                    "add",
+                                                    QbeType::Ptr,
+                                                    base,
+                                                    QbeValue::Int(offset.bytes() as i64),
+                                                )
+                                            }
+                                        }
+                                        ConstValue::ZeroSized => QbeValue::Int(0),
+                                        ConstValue::Scalar(_) => {
+                                            let layout = self.layout_of(ty);
+                                            let tmp = self.f.emit_alloc(
+                                                layout.size.bytes().max(1),
+                                                layout.align.bytes().max(1),
+                                            );
+                                            let v = self.const_value(cv, ty);
+                                            self.store_typed(
+                                                tmp.clone(),
+                                                self.qbe_type_of(ty),
+                                                v,
+                                            );
+                                            tmp
+                                        }
+                                        other => self.fatal(format!(
+                                            "qbe-mbt: indirect call argument constant {other:?} is not supported"
+                                        )),
+                                    };
+                                    call_args.push((QbeType::Ptr, addr));
+                                    continue;
+                                }
+                                Operand::RuntimeChecks(_) => {
+                                    self.fatal("qbe-mbt: indirect call argument from RuntimeChecks")
+                                }
                             };
                             let (addr, _ty) = self.place_addr(place);
                             call_args.push((QbeType::Ptr, addr));
@@ -2423,11 +4533,10 @@ pub fn codegen_fn<'tcx>(cx: &mut CodegenCx<'tcx>, instance: Instance<'tcx>) {
     let tcx = cx.tcx;
     match instance.def {
         ty::InstanceKind::Item(_) => {}
-        // Drop glue has compiler-generated MIR (calls to the Drop impl and to
-        // the drop glue of the fields), so the normal lowering path works.
-        ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(_))) => {}
-        // FIXME(qbe-mbt): other shims (closures, vtable shims, generator
-        // shims) and intrinsics need dedicated lowering (M3).
+        // Compiler-generated shims (drop glue, closure shims, fn-pointer
+        // reification, ...) have synthesized MIR, so the normal lowering path
+        // handles them. Intrinsics and virtual instances have no MIR.
+        ty::InstanceKind::Shim(_) => {}
         other => tcx
             .sess
             .dcx()
