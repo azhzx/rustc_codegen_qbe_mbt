@@ -201,9 +201,32 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
         let mut added = false;
         let pending: Vec<_> = cx.pending_drop_glue.borrow_mut().drain(..).collect();
         let data_refs = cx.consts.referenced_functions(tcx);
-        // Missing non-shim items are a rustc mono-item collection issue; they
-        // are left to the collector because forcing optimized_mir can ICE.
-        for instance in pending.into_iter().chain(data_refs) {
+        let local_crate = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string();
+        let user_crate = std::env::var_os("QBE_MBT_SYSROOT_BUILD").is_none()
+            && !matches!(local_crate.as_str(), "core" | "alloc" | "std");
+        // Direct calls from bodies: shims, closures, and (in user crates)
+        // missing drop items. The latter are drop-elaboration outputs that the
+        // mono-item collector does not always include.
+        for instance in pending {
+            let symbol = tcx.symbol_name(instance).name.to_string();
+            let symbol_lc = symbol.to_lowercase();
+            let codegen_missing = match instance.def {
+                ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)) => false,
+                ty::InstanceKind::Shim(_) => true,
+                ty::InstanceKind::Item(def_id) => {
+                    tcx.def_kind(def_id) == rustc_hir::def::DefKind::Closure
+                        || (user_crate
+                            && (symbol_lc.contains("drop") || symbol_lc.contains("call")))
+                }
+                _ => false,
+            };
+            if codegen_missing && !cx.module.contains_function(&symbol) {
+                crate::base::codegen_fn(&mut cx, instance);
+                added = true;
+            }
+        }
+        // Vtable/data references: shims and closures only.
+        for instance in data_refs {
             let codegen_missing = match instance.def {
                 ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)) => false,
                 ty::InstanceKind::Shim(_) => true,

@@ -455,6 +455,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                             }
                         }
                         GlobalAlloc::Function { instance, .. } => {
+                            self.pending_drop_glue.borrow_mut().push(instance);
                             QbeValue::Global(self.tcx.symbol_name(instance).name.to_string())
                         }
                         GlobalAlloc::Static(def_id) => self.static_qbe_value(def_id),
