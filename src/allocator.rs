@@ -11,7 +11,8 @@
 //! AllocatorMethod special/global distinction wired through this function.
 
 use rustc_ast::expand::allocator::{
-    AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, SpecialAllocatorMethod, global_fn_name,
+    AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, SpecialAllocatorMethod,
+    default_fn_name, global_fn_name,
 };
 use rustc_symbol_mangling::mangle_internal_symbol;
 
@@ -51,6 +52,20 @@ pub(crate) fn codegen(tcx: TyCtxt<'_>, module: &mut QbeModule, methods: &[Alloca
         let block = f.new_block();
         f.switch_to_block(block);
         let p = |i: usize| QbeValue::Param(i as u32);
+        // A user #[global_allocator] provides its own alloc/default methods;
+        // call them directly. Only the default System allocator falls back to
+        // libc (its __rdl_* wrappers use an ABI we do not lower yet).
+        let to = mangle_internal_symbol(tcx, &default_fn_name(method.name));
+        if !to.contains("rdl_") {
+            let args: Vec<(QbeType, QbeValue)> = params
+                .iter()
+                .enumerate()
+                .map(|(i, (_, t))| (*t, QbeValue::Param(i as u32)))
+                .collect();
+            let result = f.emit_call(&to, ret, &args);
+            f.ret(result);
+            continue;
+        }
         match method.special {
             Some(SpecialAllocatorMethod::Alloc) => {
                 let size = p(0);
