@@ -4557,31 +4557,21 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             n if n.starts_with("atomic_") => {
                 let rhs = self.operand_scalar(&args[1]);
                 let rhs = cast::int_to_int(self.f, rhs, qbe_ty, QbeType::I32, false);
-                let text = match n {
-                    "atomic_add" | "atomic_xadd" => &ldadd,
-                    "atomic_sub" | "atomic_xsub" => {
-                        let neg = self.f.emit_bin("sub", QbeType::I32, QbeValue::Int(0), rhs);
-                        let old = self
-                            .f
-                            .emit_asm(Some(QbeType::I32), &ldadd, &[neg, ptr])
-                            .unwrap();
-                        let old = cast_to(self, old);
-                        self.write_place(destination, old);
-                        return;
-                    }
-                    "atomic_and" | "atomic_andn" => &ldclr,
-                    "atomic_or" => &ldset,
-                    "atomic_xor" => &ldeor,
-                    "atomic_max" => &ldsmax,
-                    "atomic_min" => &ldsmin,
-                    "atomic_umax" => &ldumax,
-                    "atomic_umin" => &ldumin,
+                let sub = match n {
+                    "atomic_add" | "atomic_xadd" => "add",
+                    "atomic_sub" | "atomic_xsub" => "sub",
+                    "atomic_and" | "atomic_andn" => "and",
+                    "atomic_or" => "or",
+                    "atomic_xor" => "xor",
                     other => self.fatal(format!("qbe-mbt: {other} on 8/16-bit atomics")),
                 };
-                let old = self
-                    .f
-                    .emit_asm(Some(QbeType::I32), text, &[rhs, ptr])
-                    .unwrap();
+                let old = self.f.emit_atomic_rmw(
+                    &format!("atomicrmw{suffix}"),
+                    sub,
+                    QbeType::I32,
+                    ptr,
+                    rhs,
+                );
                 let old = cast_to(self, old);
                 self.write_place(destination, old);
             }

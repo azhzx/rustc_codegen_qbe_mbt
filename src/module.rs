@@ -302,6 +302,23 @@ impl QbeFunction {
         }
     }
 
+    /// Emit a native atomic read-modify-write op.
+    pub fn emit_atomic_rmw(
+        &mut self,
+        op: &str,
+        sub: &str,
+        ty: QbeType,
+        ptr: QbeValue,
+        val: QbeValue,
+    ) -> QbeValue {
+        let to = self.new_temp(ty);
+        let tos = self.op_name(&to);
+        let p = self.op_name(&ptr);
+        let v = self.op_name(&val);
+        self.emit_raw(format!("\t{tos} ={} {op} {sub} {p}, {v}", ty.class()));
+        to
+    }
+
     /// Emit a three-operand instruction.
     pub fn emit_ternop(
         &mut self,
