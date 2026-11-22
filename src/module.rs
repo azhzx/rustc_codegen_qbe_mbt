@@ -170,6 +170,19 @@ impl QbeFunction {
         }
     }
 
+    /// Insert an assembly label at the start of a block. Used by asm labels:
+    /// the asm text branches to the local label, and the block itself keeps its
+    /// normal CFG predecessors so QBE does not drop it as unreachable.
+    pub fn prepend_asm_label(&mut self, block: QbeBlock, label: &str) {
+        let text = format!("\tasm \"{label}:\"");
+        let pos = self
+            .lines
+            .iter()
+            .position(|line| line.block == block)
+            .unwrap_or(self.lines.len());
+        self.lines.insert(pos, Line { block, text });
+    }
+
     pub fn emit_raw(&mut self, text: String) {
         self.lines.push(Line {
             block: self.current_block,
@@ -367,6 +380,42 @@ impl QbeFunction {
                 None
             }
         }
+    }
+
+    /// Emit a multi-output inline-asm instruction.
+    pub fn emit_asm_multi(
+        &mut self,
+        outputs: &[QbeType],
+        text: &str,
+        args: &[QbeValue],
+    ) -> Vec<QbeValue> {
+        if outputs.is_empty() {
+            self.emit_asm(None, text, args);
+            return Vec::new();
+        }
+        let mut outs = Vec::new();
+        let mut out_names = Vec::new();
+        let mut classes = Vec::new();
+        for ty in outputs {
+            let v = self.new_temp(*ty);
+            out_names.push(self.op_name(&v));
+            classes.push(ty.class());
+            outs.push(v);
+        }
+        let arg_str = args
+            .iter()
+            .map(|v| self.op_name(v))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if arg_str.is_empty() {
+            String::new()
+        } else {
+            format!(" ({arg_str})")
+        };
+        let out_str = out_names.join(", ");
+        let cls_str = classes.join(",");
+        self.emit_raw(format!("\t{out_str} ={cls_str} asm \"{text}\"{suffix}"));
+        outs
     }
 
     /// Emit inline asm with a pre-existing destination temp (used by CAS,

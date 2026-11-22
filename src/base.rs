@@ -3645,27 +3645,29 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         use rustc_ast::InlineAsmTemplatePiece;
         use rustc_middle::mir::InlineAsmOperand;
 
-        let mut out_idx: Option<usize> = None;
-        for (i, op) in operands.iter().enumerate() {
-            if matches!(
-                op,
-                InlineAsmOperand::Out { .. } | InlineAsmOperand::InOut { .. }
-            ) {
-                if out_idx.is_some() {
-                    self.fatal(
-                        "qbe-mbt: inline asm with multiple outputs is not implemented yet (M4)",
-                    );
-                }
-                out_idx = Some(i);
-            }
-        }
+        let out_indices: Vec<usize> = operands
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| {
+                matches!(
+                    op,
+                    InlineAsmOperand::Out { .. } | InlineAsmOperand::InOut { .. }
+                )
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let multi = out_indices.len() > 1;
 
         let mut consts: Vec<Option<String>> = vec![None; operands.len()];
         let mut args: Vec<QbeValue> = Vec::new();
         let mut arg_indices: Vec<Option<usize>> = vec![None; operands.len()];
-        let mut out_place = None;
+        let mut out_places: Vec<Option<Place<'tcx>>> = Vec::new();
+        let mut out_tys: Vec<QbeType> = Vec::new();
+        let mut asm_labels: Vec<(String, usize)> = Vec::new();
+        let mut out_map: Vec<usize> = vec![usize::MAX; operands.len()];
         let mut init_value = None;
-        let mut next_arg = usize::from(out_idx.is_some());
+        let mut next_out = 0usize;
+        let mut next_arg = out_indices.len();
         for (i, op) in operands.iter().enumerate() {
             match op {
                 InlineAsmOperand::In { value, .. } => {
@@ -3674,16 +3676,37 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     next_arg += 1;
                 }
                 InlineAsmOperand::Out { place, .. } => {
-                    arg_indices[i] = Some(0);
-                    out_place = *place;
+                    if place.is_none() {
+                        // lateout with `_`: a clobbered register, not a result.
+                        continue;
+                    }
+                    out_map[i] = next_out;
+                    arg_indices[i] = Some(next_out);
+                    next_out += 1;
+                    let ty = place
+                        .map(|p| self.qbe_type_of(self.place_ty(p)))
+                        .unwrap_or(QbeType::I64);
+                    out_places.push(*place);
+                    out_tys.push(ty);
                 }
                 InlineAsmOperand::InOut {
                     in_value,
                     out_place: p,
                     ..
                 } => {
-                    arg_indices[i] = Some(0);
-                    out_place = *p;
+                    if multi {
+                        self.fatal(
+                            "qbe-mbt: multi-output asm with inout operands is not supported yet",
+                        );
+                    }
+                    out_map[i] = next_out;
+                    arg_indices[i] = Some(next_out);
+                    next_out += 1;
+                    let ty = p
+                        .map(|p| self.qbe_type_of(self.place_ty(p)))
+                        .unwrap_or(QbeType::I64);
+                    out_places.push(*p);
+                    out_tys.push(ty);
                     init_value = Some(self.operand_scalar(in_value));
                 }
                 InlineAsmOperand::Const { value } => {
@@ -3728,8 +3751,15 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     s.push_str(&self.tcx.symbol_name(instance).name.to_string());
                     consts[i] = Some(s);
                 }
-                InlineAsmOperand::Label { .. } => {
-                    self.fatal("qbe-mbt: inline asm labels are not implemented yet (M4)");
+                InlineAsmOperand::Label { target_index } => {
+                    let name = format!(
+                        ".Lqbe_asm_{}_{}",
+                        self.instance.def_id().index.as_usize(),
+                        self.hfa_counter
+                    );
+                    self.hfa_counter += 1;
+                    consts[i] = Some(name.clone());
+                    asm_labels.push((name, *target_index));
                 }
             }
         }
@@ -3760,26 +3790,46 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             }
         }
 
-        let ret_ty = out_place
-            .map(|p| self.qbe_type_of(self.place_ty(p)))
-            .or_else(|| out_idx.map(|_| QbeType::I64));
-        let result = match init_value {
-            Some(init) => {
-                let ty = ret_ty.unwrap();
-                let tmp = self.f.emit_un("copy", ty, init);
-                self.f.emit_asm_into(tmp.clone(), &text, &args);
-                Some(tmp)
+        if multi {
+            let temps = self.f.emit_asm_multi(&out_tys, &text, &args);
+            for (place, value) in out_places.into_iter().zip(temps) {
+                if let Some(place) = place {
+                    self.write_place(place, value);
+                }
             }
-            None => self.f.emit_asm(ret_ty, &text, &args),
-        };
-        if let (Some(place), Some(value)) = (out_place, result) {
-            self.write_place(place, value);
+        } else {
+            let ret_ty = out_tys.first().copied();
+            let result = match init_value {
+                Some(init) => {
+                    let ty = ret_ty.unwrap_or(QbeType::I64);
+                    let tmp = self.f.emit_un("copy", ty, init);
+                    self.f.emit_asm_into(tmp.clone(), &text, &args);
+                    Some(tmp)
+                }
+                None => self.f.emit_asm(ret_ty, &text, &args),
+            };
+            if let (Some(Some(place)), Some(value)) = (out_places.first().copied(), result) {
+                self.write_place(place, value);
+            }
         }
         if options.contains(rustc_ast::InlineAsmOptions::NORETURN) || targets.is_empty() {
             self.f.emit_void0("hlt");
         } else {
-            let b = self.blocks[targets[0].index()];
-            self.f.jmp(b);
+            let fall = self.blocks[targets[0].index()];
+            if let Some((name, target_index)) = asm_labels.first() {
+                let label_block = self.blocks[targets[*target_index].index()];
+                self.f.prepend_asm_label(label_block, name);
+                // Keep the label target in the CFG: the asm branch itself is
+                // opaque to QBE. The condition is an opaque zero, so the edge
+                // is never taken but the block is reachable and retained.
+                let zero = self
+                    .f
+                    .emit_asm(Some(QbeType::I32), "mov %w0, #0", &[])
+                    .unwrap();
+                self.f.jnz(zero, label_block, fall);
+            } else {
+                self.f.jmp(fall);
+            }
         }
     }
 
