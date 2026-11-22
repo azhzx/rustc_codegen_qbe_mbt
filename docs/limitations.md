@@ -130,10 +130,11 @@ Still missing or partial:
 - ./y.sh sysroot installs a self-hosted sysroot at dist/sysroot (core, alloc,
   std, compiler_builtins and dependency rlibs/rmeta). Plain rustc --sysroot
   and dist/cargo-qbe can compile std-using rlibs (y.sh sysroot-test and
-  y.sh cargo-smoke). An empty std binary now links and runs. A hello-world
-  using Vec/drop/formatting still fails to link because a few Drop/closure
-  items referenced from user code are absent from the mono-item list; forcing
-  optimized_mir for them hits rustc ICEs, so this remains the M4 blocker.
+  y.sh cargo-smoke). Empty and hello-world std binaries now link and run:
+  println!, Vec, iterators/collect, formatting, pthread mutexes and custom
+  global allocators work. Remaining M4 gaps are 8/16-bit and i128 atomic
+  instructions (plain load/store), the full extern-C aggregate/HFA ABI, and
+  inline asm/global_asm!.
 - The backend has a main entry wrapper (main calling the Start lang item), so
   bin crates produce a _main symbol once the remaining generics link.
 - Weak/linkonce definitions and #[link_section] use the assembly path (the
