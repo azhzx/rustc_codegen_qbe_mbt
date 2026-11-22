@@ -302,6 +302,24 @@ impl QbeFunction {
         }
     }
 
+    /// Emit a three-operand instruction.
+    pub fn emit_ternop(
+        &mut self,
+        op: &str,
+        ty: QbeType,
+        a: QbeValue,
+        b: QbeValue,
+        c: QbeValue,
+    ) -> QbeValue {
+        let to = self.new_temp(ty);
+        let tos = self.op_name(&to);
+        let a1 = self.op_name(&a);
+        let b1 = self.op_name(&b);
+        let c1 = self.op_name(&c);
+        self.emit_raw(format!("\t{tos} ={} {op} {a1}, {b1}, {c1}", ty.class()));
+        to
+    }
+
     /// Emit an inline-assembly instruction. Operand 0 is the result and the
     /// remaining operands are arguments (qbe.mbt InlineAsm extension).
     pub fn emit_asm(

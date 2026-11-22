@@ -4510,14 +4510,16 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             |this: &mut Self, v: QbeValue| cast::int_to_int(this.f, v, QbeType::I32, qbe_ty, false);
         match name {
             "atomic_load" => {
-                let v = self.f.emit_asm(Some(QbeType::I32), &ldar, &[ptr]).unwrap();
+                let v = self
+                    .f
+                    .emit_un(&format!("atomicload{suffix}"), QbeType::I32, ptr);
                 let v = cast_to(self, v);
                 self.write_place(destination, v);
             }
             "atomic_store" => {
                 let v = self.operand_scalar(&args[1]);
                 let v = cast::int_to_int(self.f, v, qbe_ty, QbeType::I32, false);
-                self.f.emit_asm(None, &stlr, &[v, ptr]);
+                self.f.emit_void(&format!("atomicstore{suffix}"), v, ptr);
             }
             "atomic_fence" => self.atomic_barrier(),
             "atomic_xchg" => {
