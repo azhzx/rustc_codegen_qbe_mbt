@@ -54,6 +54,7 @@ fn emit_module(
 ) -> Result<CompiledModule, String> {
     let weak_symbols = module.weak_symbols.clone();
     let global_asm = module.global_asm.clone();
+    let c_wrappers = module.c_wrappers.clone();
     let mut il = module.emit_il();
     if il.trim().is_empty() {
         // A codegen unit can legitimately contain no functions (empty crate,
@@ -154,6 +155,48 @@ fn emit_module(
             .map_err(|err| format!("error writing object file: {err}"))?;
         file.flush()
             .map_err(|err| format!("error writing object file: {err}"))?;
+    }
+
+    if !c_wrappers.is_empty() {
+        let c_path = tmp_file.with_extension("wrap.c");
+        let o_path = tmp_file.with_extension("wrap.o");
+        let merged = tmp_file.with_extension("merged.o");
+        let mut src = String::new();
+        for wrapper in &c_wrappers {
+            src.push_str(wrapper);
+            src.push('\n');
+        }
+        std::fs::write(&c_path, &src).map_err(|e| format!("write C wrapper: {e}"))?;
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "/usr/bin/cc".into());
+        let output = std::process::Command::new(&cc)
+            .args(["-c", "-O2", "-o"])
+            .arg(&o_path)
+            .arg(&c_path)
+            .output()
+            .map_err(|e| format!("run C compiler for wrappers: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "C wrapper compile failed:\n{}\n--- source ---\n{src}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let ld = std::env::var_os("LD").unwrap_or_else(|| "/usr/bin/ld".into());
+        let output = std::process::Command::new(&ld)
+            .arg("-r")
+            .arg("-o")
+            .arg(&merged)
+            .arg(&tmp_file)
+            .arg(&o_path)
+            .output()
+            .map_err(|e| format!("run ld -r for wrappers: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "ld -r failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        std::fs::rename(&merged, &tmp_file)
+            .map_err(|e| format!("replace object with merged object: {e}"))?;
     }
 
     Ok(CompiledModule {
@@ -285,6 +328,8 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
         }
     }
 
+    let wrappers = cx.c_wrappers.borrow().clone();
+    cx.module.c_wrappers.extend(wrappers);
     AotModule {
         producer: make_module(tcx, "").producer,
         module: cx.module,

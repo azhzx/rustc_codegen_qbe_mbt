@@ -434,6 +434,8 @@ pub struct QbeModule {
     pub weak_symbols: Vec<String>,
     /// Raw assembly from global_asm! emitted by the primary CGU.
     pub global_asm: String,
+    /// C wrapper sources needed for extern-C HFA returns.
+    pub c_wrappers: Vec<String>,
 }
 
 impl QbeModule {
@@ -444,6 +446,7 @@ impl QbeModule {
             data: String::new(),
             weak_symbols: Vec::new(),
             global_asm: String::new(),
+            c_wrappers: Vec::new(),
         }
     }
 

@@ -41,6 +41,7 @@ pub struct CodegenCx<'tcx> {
     /// Drop-glue instances referenced from function bodies but not in the
     /// mono-item list (resolved after the CGU body loop).
     pub pending_drop_glue: std::rc::Rc<std::cell::RefCell<Vec<Instance<'tcx>>>>,
+    pub c_wrappers: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
 }
 
 impl<'tcx> CodegenCx<'tcx> {
@@ -50,6 +51,7 @@ impl<'tcx> CodegenCx<'tcx> {
             module,
             consts: crate::constant::ConstantCx::new(),
             pending_drop_glue: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            c_wrappers: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         }
     }
 
@@ -67,6 +69,8 @@ pub struct FunctionCx<'a, 'tcx> {
     pub f: &'a mut QbeFunction,
     pub consts: &'a mut crate::constant::ConstantCx,
     pub pending_drop_glue: std::rc::Rc<std::cell::RefCell<Vec<Instance<'tcx>>>>,
+    pub c_wrappers: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    pub hfa_counter: usize,
     pub local_offsets: Vec<u64>,
     pub local_types: Vec<Ty<'tcx>>,
     pub frame: QbeValue,
@@ -620,6 +624,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         f: &'a mut QbeFunction,
         consts: &'a mut crate::constant::ConstantCx,
         pending_drop_glue: std::rc::Rc<std::cell::RefCell<Vec<Instance<'tcx>>>>,
+        c_wrappers: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
         sret: bool,
         return_type: Option<QbeType>,
     ) -> Self {
@@ -679,6 +684,8 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             f,
             consts,
             pending_drop_glue,
+            c_wrappers,
+            hfa_counter: 0,
             local_offsets,
             local_types,
             frame,
@@ -6370,6 +6377,159 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         self.tcx.mk_type_list_from_iter(tys.into_iter())
     }
 
+    fn hfa_count(&self, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Option<usize> {
+        let rustc_target::callconv::PassMode::Cast { cast, .. } = &fn_abi.ret.mode else {
+            return None;
+        };
+        if !matches!(
+            fn_abi.conv,
+            rustc_abi::CanonAbi::Rust | rustc_abi::CanonAbi::RustCold
+        ) && cast.rest.unit.kind == rustc_abi::RegKind::Float
+        {
+            let n = (cast.rest.total.bytes() / cast.rest.unit.size.bytes()) as usize;
+            if n >= 2 {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    fn c_type_for(&mut self, layout: TyAndLayout<'tcx>, defs: &mut String, tag: usize) -> String {
+        let name = format!("__qbe_hfa_t{tag}");
+        defs.push_str(&format!("typedef struct {{ "));
+        let cx = common::FullyMonomorphizedLayoutCx(self.tcx);
+        for i in 0..layout.fields.count() {
+            let f = layout.field(&cx, i);
+            match f.ty.kind() {
+                ty::Float(ty::FloatTy::F32) => defs.push_str("float f"),
+                ty::Float(ty::FloatTy::F64) => defs.push_str("double f"),
+                ty::Int(_) => defs.push_str(match f.layout.size.bytes() {
+                    1 => "int8_t f",
+                    2 => "int16_t f",
+                    4 => "int32_t f",
+                    8 => "int64_t f",
+                    _ => "struct { uint64_t lo, hi; } f",
+                }),
+                ty::Uint(_) => defs.push_str(match f.layout.size.bytes() {
+                    1 => "uint8_t f",
+                    2 => "uint16_t f",
+                    4 => "uint32_t f",
+                    _ => "uint64_t f",
+                }),
+                ty::RawPtr(..) | ty::Ref(..) | ty::FnPtr(..) => defs.push_str("void *f"),
+                other => self.fatal(format!("qbe-mbt: HFA C field type {other:?}")),
+            }
+            defs.push_str(&format!("{i}; "));
+        }
+        defs.push_str(&format!("}} {name};\n"));
+        name
+    }
+
+    fn codegen_hfa_call(
+        &mut self,
+        symbol: &str,
+        fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
+        args: &[Operand<'tcx>],
+        destination: Place<'tcx>,
+        target: Option<mir::BasicBlock>,
+    ) {
+        let n = self.hfa_count(fn_abi).unwrap();
+        let tag = self.hfa_counter;
+        self.hfa_counter += 1;
+        let mut defs = String::from("#include <stdint.h>\n");
+        let ret_ty = self.c_type_for(fn_abi.ret.layout, &mut defs, tag * 8);
+        let mut arg_types = Vec::new();
+        for (i, arg) in fn_abi.args.iter().enumerate() {
+            match crate::abi::arg_mode(self.tcx, arg) {
+                QbeArgMode::Ignore => {}
+                QbeArgMode::Cast { unit, count, .. } if unit.is_float() => {
+                    let t = self.c_type_for(arg.layout, &mut defs, tag * 8 + 1 + i);
+                    arg_types.push(t);
+                    let _ = count;
+                }
+                QbeArgMode::Direct(t) => {
+                    let c = match t {
+                        QbeType::F32 => "float",
+                        QbeType::F64 => "double",
+                        QbeType::I8 => "int8_t",
+                        QbeType::I16 => "int16_t",
+                        QbeType::I32 => "int32_t",
+                        QbeType::I64 => "int64_t",
+                        _ => "void *",
+                    };
+                    arg_types.push(c.to_string());
+                }
+                QbeArgMode::Indirect => arg_types.push("void *".into()),
+                QbeArgMode::Pair(..) => self.fatal("qbe-mbt: HFA wrapper with pair argument"),
+                QbeArgMode::Cast { .. } => self.fatal("qbe-mbt: HFA wrapper with non-float cast"),
+            }
+        }
+        let wrap = format!("__qbe_hfa_{}_{}", tag, n);
+        defs.push_str(&format!("extern {ret_ty} {symbol}("));
+        for (i, t) in arg_types.iter().enumerate() {
+            if i > 0 {
+                defs.push_str(", ");
+            }
+            defs.push_str(t);
+        }
+        defs.push_str(");\n");
+        defs.push_str(&format!("void {wrap}({ret_ty} *out"));
+        for (i, t) in arg_types.iter().enumerate() {
+            defs.push_str(&format!(", {t} a{i}"));
+        }
+        defs.push_str(&format!(") {{ *out = {symbol}("));
+        for i in 0..arg_types.len() {
+            if i > 0 {
+                defs.push_str(", ");
+            }
+            defs.push_str(&format!("a{i}"));
+        }
+        defs.push_str("); }\n");
+        self.c_wrappers.borrow_mut().push(defs);
+        let (out, _) = self.place_addr(destination);
+        let mut call_args: Vec<(QbeType, QbeValue)> = vec![(QbeType::Ptr, out)];
+        for (i, arg) in fn_abi.args.iter().enumerate() {
+            match crate::abi::arg_mode(self.tcx, arg) {
+                QbeArgMode::Ignore => {}
+                QbeArgMode::Cast {
+                    unit,
+                    count,
+                    base_offset,
+                    ..
+                } if unit.is_float() => {
+                    let op = &args[i];
+                    let (addr, _) = match op {
+                        Operand::Copy(p) | Operand::Move(p) => self.place_addr(*p),
+                        _ => self.fatal("qbe-mbt: HFA constant argument"),
+                    };
+                    for j in 0..count {
+                        let off = arg.layout.fields.offset(j).bytes();
+                        let a = self.add_off(addr.clone(), off + base_offset);
+                        let v = self.load_typed(a, unit);
+                        call_args.push((unit, v));
+                    }
+                }
+                QbeArgMode::Direct(t) => call_args.push((t, self.operand_scalar(&args[i]))),
+                QbeArgMode::Indirect => {
+                    let (addr, _) = match &args[i] {
+                        Operand::Copy(p) | Operand::Move(p) => self.place_addr(*p),
+                        _ => self.fatal("qbe-mbt: HFA indirect constant argument"),
+                    };
+                    call_args.push((QbeType::Ptr, addr));
+                }
+                QbeArgMode::Pair(..) => {}
+                QbeArgMode::Cast { .. } => self.fatal("qbe-mbt: HFA wrapper with non-float cast"),
+            }
+        }
+        self.f.emit_call(&wrap, None, &call_args);
+        if let Some(t) = target {
+            let b = self.blocks[t.index()];
+            self.f.jmp(b);
+        } else {
+            self.f.emit_void0("hlt");
+        }
+    }
+
     fn codegen_call(
         &mut self,
         func: &Operand<'tcx>,
@@ -6499,6 +6659,12 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         {
             self.codegen_virtual_call(fn_abi, instance, args, destination, target, span);
             return;
+        }
+        if self.hfa_count(fn_abi).is_some() {
+            if let Some(name) = direct_name.as_deref() {
+                self.codegen_hfa_call(name, fn_abi, args, destination, target);
+                return;
+            }
         }
         let callee_sig = callee_ty.fn_sig(self.tcx);
         let rust_call = callee_sig.skip_binder().abi() == rustc_abi::ExternAbi::RustCall;
@@ -7021,6 +7187,7 @@ pub fn codegen_fn_with_mir<'tcx>(
         f,
         &mut cx.consts,
         pending_drop_glue,
+        cx.c_wrappers.clone(),
         sig.sret,
         sig.ret,
     );

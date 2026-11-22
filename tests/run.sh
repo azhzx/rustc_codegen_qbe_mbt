@@ -37,7 +37,9 @@ for src in "$root"/tests/run-pass/*.rs; do
         status=1
         continue
     fi
-    if ! cc -o "$tmp/$name" "$root/tests/harness.c" "$tmp/lib$name.a" -lSystem; then
+    extra_c=""
+    if [ "$name" = 21_c_hfa ]; then extra_c="$root/tests/c_hfa.c"; fi
+    if ! cc -o "$tmp/$name" "$root/tests/harness.c" "$tmp/lib$name.a" $extra_c -lSystem; then
         echo "FAIL: $name (link)" >&2
         status=1
         continue
