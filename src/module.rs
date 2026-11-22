@@ -302,6 +302,54 @@ impl QbeFunction {
         }
     }
 
+    /// Emit an inline-assembly instruction. Operand 0 is the result and the
+    /// remaining operands are arguments (qbe.mbt InlineAsm extension).
+    pub fn emit_asm(
+        &mut self,
+        ret_ty: Option<QbeType>,
+        text: &str,
+        args: &[QbeValue],
+    ) -> Option<QbeValue> {
+        let arg_str = args
+            .iter()
+            .map(|v| self.op_name(v))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if arg_str.is_empty() {
+            String::new()
+        } else {
+            format!(" ({arg_str})")
+        };
+        match ret_ty {
+            Some(t) => {
+                let to = self.new_temp(t);
+                let tos = self.op_name(&to);
+                self.emit_raw(format!("\t{tos} ={} asm \"{text}\"{suffix}", t.class()));
+                Some(to)
+            }
+            None => {
+                self.emit_raw(format!("\tasm \"{text}\"{suffix}"));
+                None
+            }
+        }
+    }
+
+    /// Emit inline asm with a pre-existing destination temp (used by CAS,
+    /// which writes the old value into the expected-value register).
+    pub fn emit_asm_into(&mut self, to: QbeValue, text: &str, args: &[QbeValue]) {
+        let arg_str = args
+            .iter()
+            .map(|v| self.op_name(v))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tos = self.op_name(&to);
+        let class = match &to {
+            QbeValue::Temp(id) => self.values[*id as usize].class(),
+            _ => "w",
+        };
+        self.emit_raw(format!("\t{tos} ={class} asm \"{text}\" ({arg_str})"));
+    }
+
     /// Emit an indirect call through a function pointer value.
     pub fn emit_call_indirect(
         &mut self,

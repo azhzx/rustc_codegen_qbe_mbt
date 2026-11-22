@@ -3628,6 +3628,154 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         cast::truncate_int(self.f, diff, QbeType::I32, out_ty)
     }
 
+    fn codegen_inline_asm(
+        &mut self,
+        template: &[rustc_ast::InlineAsmTemplatePiece],
+        operands: &[rustc_middle::mir::InlineAsmOperand<'tcx>],
+        options: rustc_ast::InlineAsmOptions,
+        targets: &[mir::BasicBlock],
+    ) {
+        use rustc_ast::InlineAsmTemplatePiece;
+        use rustc_middle::mir::InlineAsmOperand;
+
+        let mut out_idx: Option<usize> = None;
+        for (i, op) in operands.iter().enumerate() {
+            if matches!(
+                op,
+                InlineAsmOperand::Out { .. } | InlineAsmOperand::InOut { .. }
+            ) {
+                if out_idx.is_some() {
+                    self.fatal(
+                        "qbe-mbt: inline asm with multiple outputs is not implemented yet (M4)",
+                    );
+                }
+                out_idx = Some(i);
+            }
+        }
+
+        let mut consts: Vec<Option<String>> = vec![None; operands.len()];
+        let mut args: Vec<QbeValue> = Vec::new();
+        let mut arg_indices: Vec<Option<usize>> = vec![None; operands.len()];
+        let mut out_place = None;
+        let mut init_value = None;
+        let mut next_arg = usize::from(out_idx.is_some());
+        for (i, op) in operands.iter().enumerate() {
+            match op {
+                InlineAsmOperand::In { value, .. } => {
+                    arg_indices[i] = Some(next_arg);
+                    args.push(self.operand_scalar(value));
+                    next_arg += 1;
+                }
+                InlineAsmOperand::Out { place, .. } => {
+                    arg_indices[i] = Some(0);
+                    out_place = *place;
+                }
+                InlineAsmOperand::InOut {
+                    in_value,
+                    out_place: p,
+                    ..
+                } => {
+                    arg_indices[i] = Some(0);
+                    out_place = *p;
+                    init_value = Some(self.operand_scalar(in_value));
+                }
+                InlineAsmOperand::Const { value } => {
+                    let konst = self.monomorphize(value.const_);
+                    let cv = konst
+                        .eval(self.tcx, ty::TypingEnv::fully_monomorphized(), value.span)
+                        .unwrap_or_else(|e| self.fatal(format!("inline asm const: {e:?}")));
+                    let text = match cv {
+                        ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(int)) => {
+                            int.to_bits(int.size()).to_string()
+                        }
+                        _ => self.fatal("qbe-mbt: unsupported inline asm const"),
+                    };
+                    consts[i] = Some(text);
+                }
+                InlineAsmOperand::SymFn { value } => {
+                    let konst = self.monomorphize(value.const_);
+                    let cv = konst
+                        .eval(self.tcx, ty::TypingEnv::fully_monomorphized(), value.span)
+                        .unwrap_or_else(|e| self.fatal(format!("inline asm sym: {e:?}")));
+                    let sym = match cv {
+                        ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Ptr(ptr, _)) => {
+                            match self
+                                .tcx
+                                .global_alloc(ptr.prov_and_relative_offset().0.alloc_id())
+                            {
+                                GlobalAlloc::Function { instance, .. } => {
+                                    self.tcx.symbol_name(instance).name.to_string()
+                                }
+                                other => self.fatal(format!("inline asm sym fn: {other:?}")),
+                            }
+                        }
+                        _ => self.fatal("qbe-mbt: unsupported inline asm sym"),
+                    };
+                    let mut s = String::from("$");
+                    s.push_str(&sym);
+                    consts[i] = Some(s);
+                }
+                InlineAsmOperand::SymStatic { def_id } => {
+                    let instance = Instance::mono(self.tcx, *def_id);
+                    let mut s = String::from("$");
+                    s.push_str(&self.tcx.symbol_name(instance).name.to_string());
+                    consts[i] = Some(s);
+                }
+                InlineAsmOperand::Label { .. } => {
+                    self.fatal("qbe-mbt: inline asm labels are not implemented yet (M4)");
+                }
+            }
+        }
+
+        let mut text = String::new();
+        for piece in template {
+            match piece {
+                InlineAsmTemplatePiece::String(s) => text.push_str(s),
+                InlineAsmTemplatePiece::Placeholder {
+                    operand_idx,
+                    modifier,
+                    ..
+                } => {
+                    let i = *operand_idx;
+                    if let Some(c) = consts[i].as_ref() {
+                        text.push_str(c);
+                        continue;
+                    }
+                    let idx = arg_indices[i].unwrap_or_else(|| {
+                        self.fatal("qbe-mbt: inline asm placeholder without an operand")
+                    });
+                    text.push('%');
+                    if let Some(m) = modifier {
+                        text.push(*m);
+                    }
+                    text.push_str(&idx.to_string());
+                }
+            }
+        }
+
+        let ret_ty = out_place
+            .map(|p| self.qbe_type_of(self.place_ty(p)))
+            .or_else(|| out_idx.map(|_| QbeType::I64));
+        let result = match init_value {
+            Some(init) => {
+                let ty = ret_ty.unwrap();
+                let tmp = self.f.emit_un("copy", ty, init);
+                self.f.emit_asm_into(tmp.clone(), &text, &args);
+                Some(tmp)
+            }
+            None => self.f.emit_asm(ret_ty, &text, &args),
+        };
+        if let (Some(place), Some(value)) = (out_place, result) {
+            self.write_place(place, value);
+        }
+        if options.contains(rustc_ast::InlineAsmOptions::NORETURN) || targets.is_empty() {
+            self.f.emit_void0("hlt");
+        } else {
+            let b = self.blocks[targets[0].index()];
+            self.f.jmp(b);
+        }
+    }
+
     fn codegen_terminator(&mut self, kind: &mir::TerminatorKind<'tcx>, span: Span) {
         match kind {
             mir::TerminatorKind::Goto { target, .. } => {
@@ -3670,6 +3818,15 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             }
             mir::TerminatorKind::FalseEdge { .. } | mir::TerminatorKind::FalseUnwind { .. } => {
                 self.fatal("qbe-mbt: false-edge terminators should not reach codegen");
+            }
+            mir::TerminatorKind::InlineAsm {
+                template,
+                operands,
+                options,
+                targets,
+                ..
+            } => {
+                self.codegen_inline_asm(template, operands, *options, targets);
             }
             mir::TerminatorKind::SwitchInt { discr, targets } => {
                 self.codegen_switchint(discr, targets);
@@ -4284,6 +4441,107 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         self.store_typed(lane_addr, elem, value);
     }
 
+    fn subword_atomic(
+        &mut self,
+        name: &str,
+        ptr: QbeValue,
+        args: &[Operand<'tcx>],
+        destination: Place<'tcx>,
+        qbe_ty: QbeType,
+    ) {
+        let suffix = if qbe_ty == QbeType::I8 { "b" } else { "h" };
+        let ldar = format!("ldar{suffix} %w0, [%x1]");
+        let stlr = format!("stlr{suffix} %w0, [%x1]");
+        let swpal = format!("swpal{suffix} %w1, %w0, [%x2]");
+        let ldadd = format!("ldaddal{suffix} %w1, %w0, [%x2]");
+        let ldclr = format!("ldclral{suffix} %w1, %w0, [%x2]");
+        let ldset = format!("ldsetal{suffix} %w1, %w0, [%x2]");
+        let ldeor = format!("ldeoral{suffix} %w1, %w0, [%x2]");
+        let ldsmax = format!("ldsmaxal{suffix} %w1, %w0, [%x2]");
+        let ldsmin = format!("ldsminal{suffix} %w1, %w0, [%x2]");
+        let ldumax = format!("ldumaxal{suffix} %w1, %w0, [%x2]");
+        let ldumin = format!("lduminal{suffix} %w1, %w0, [%x2]");
+        let cast_to =
+            |this: &mut Self, v: QbeValue| cast::int_to_int(this.f, v, QbeType::I32, qbe_ty, false);
+        match name {
+            "atomic_load" => {
+                let v = self.f.emit_asm(Some(QbeType::I32), &ldar, &[ptr]).unwrap();
+                let v = cast_to(self, v);
+                self.write_place(destination, v);
+            }
+            "atomic_store" => {
+                let v = self.operand_scalar(&args[1]);
+                let v = cast::int_to_int(self.f, v, qbe_ty, QbeType::I32, false);
+                self.f.emit_asm(None, &stlr, &[v, ptr]);
+            }
+            "atomic_fence" => self.atomic_barrier(),
+            "atomic_xchg" => {
+                let rhs = self.operand_scalar(&args[1]);
+                let rhs = cast::int_to_int(self.f, rhs, qbe_ty, QbeType::I32, false);
+                let old = self
+                    .f
+                    .emit_asm(Some(QbeType::I32), &swpal, &[rhs, ptr])
+                    .unwrap();
+                let old = cast_to(self, old);
+                self.write_place(destination, old);
+            }
+            "atomic_cxchg" | "atomic_cxchgweak" => {
+                let expected = self.operand_scalar(&args[1]);
+                let new = self.operand_scalar(&args[2]);
+                let expected = cast::int_to_int(self.f, expected, qbe_ty, QbeType::I32, false);
+                let new = cast::int_to_int(self.f, new, qbe_ty, QbeType::I32, false);
+                let text = format!("casal{suffix} %w0, %w2, [%x1]");
+                let expected_success = expected.clone();
+                let old = self.f.emit_un("copy", QbeType::I32, expected);
+                self.f.emit_asm_into(old.clone(), &text, &[ptr, new]);
+                let success = self
+                    .f
+                    .emit_bin("ceqw", QbeType::I32, old.clone(), expected_success);
+                let old_ty = cast_to(self, old);
+                let dest_layout = self.layout_of(self.place_ty(destination));
+                let (dest_addr, _) = self.place_addr(destination);
+                let off0 = dest_layout.fields.offset(0).bytes();
+                let off1 = dest_layout.fields.offset(1).bytes();
+                let a0 = self.add_off(dest_addr.clone(), off0);
+                let a1 = self.add_off(dest_addr, off1);
+                self.store_typed(a0, qbe_ty, old_ty);
+                self.store_typed(a1, QbeType::I8, success);
+            }
+            n if n.starts_with("atomic_") => {
+                let rhs = self.operand_scalar(&args[1]);
+                let rhs = cast::int_to_int(self.f, rhs, qbe_ty, QbeType::I32, false);
+                let text = match n {
+                    "atomic_add" | "atomic_xadd" => &ldadd,
+                    "atomic_sub" | "atomic_xsub" => {
+                        let neg = self.f.emit_bin("sub", QbeType::I32, QbeValue::Int(0), rhs);
+                        let old = self
+                            .f
+                            .emit_asm(Some(QbeType::I32), &ldadd, &[neg, ptr])
+                            .unwrap();
+                        let old = cast_to(self, old);
+                        self.write_place(destination, old);
+                        return;
+                    }
+                    "atomic_and" | "atomic_andn" => &ldclr,
+                    "atomic_or" => &ldset,
+                    "atomic_xor" => &ldeor,
+                    "atomic_max" => &ldsmax,
+                    "atomic_min" => &ldsmin,
+                    "atomic_umax" => &ldumax,
+                    "atomic_umin" => &ldumin,
+                    other => self.fatal(format!("qbe-mbt: {other} on 8/16-bit atomics")),
+                };
+                let old = self
+                    .f
+                    .emit_asm(Some(QbeType::I32), text, &[rhs, ptr])
+                    .unwrap();
+                let old = cast_to(self, old);
+                self.write_place(destination, old);
+            }
+            _ => self.fatal(format!("qbe-mbt: unsupported subword atomic {name}")),
+        }
+    }
+
     fn codegen_intrinsic(
         &mut self,
         name: &str,
@@ -4666,6 +4924,17 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         }
                         _ => {}
                     }
+                    match target {
+                        Some(t) => {
+                            let b = self.blocks[t.index()];
+                            self.f.jmp(b);
+                        }
+                        None => self.f.emit_void0("hlt"),
+                    }
+                    return;
+                }
+                if qbe_ty == QbeType::I8 || qbe_ty == QbeType::I16 {
+                    self.subword_atomic(name, ptr, args, destination, qbe_ty);
                     match target {
                         Some(t) => {
                             let b = self.blocks[t.index()];
