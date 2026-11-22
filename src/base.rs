@@ -3956,7 +3956,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         width: u64,
         left: bool,
     ) -> QbeValue {
-        let wide = qbe_ty == QbeType::I64;
+        let wide = matches!(qbe_ty, QbeType::I64 | QbeType::Ptr);
         let zero = QbeValue::Int(0);
         let s_zero = self.f.emit_bin(
             if wide { "ceql" } else { "ceqw" },
@@ -4006,7 +4006,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         new: QbeValue,
         qbe_ty: QbeType,
     ) -> QbeValue {
-        let (sym, ty) = if qbe_ty == QbeType::I64 {
+        let (sym, ty) = if matches!(qbe_ty, QbeType::I64 | QbeType::Ptr) {
             ("OSAtomicCompareAndSwap64Barrier", QbeType::I64)
         } else {
             ("OSAtomicCompareAndSwap32Barrier", QbeType::I32)
@@ -4044,7 +4044,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             }
             "atomic_max" | "atomic_min" | "atomic_umax" | "atomic_umin" => {
                 let is_max = op.ends_with("max");
-                let wide = qbe_ty == QbeType::I64;
+                let wide = matches!(qbe_ty, QbeType::I64 | QbeType::Ptr);
                 let cmp = match (signed, is_max, wide) {
                     (true, true, true) => "csgtl",
                     (true, false, true) => "csltl",
@@ -4118,7 +4118,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         self.f.switch_to_block(header);
         let old = self.load_typed(slot.clone(), qbe_ty);
         let eq = self.f.emit_bin(
-            if qbe_ty == QbeType::I64 {
+            if matches!(qbe_ty, QbeType::I64 | QbeType::Ptr) {
                 "ceql"
             } else {
                 "ceqw"
@@ -4373,7 +4373,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 }
                 let width = self.layout_of(ty).size.bytes() * 8;
                 let qbe_ty = self.qbe_type_of(ty);
-                let wide = qbe_ty == QbeType::I64;
+                let wide = matches!(qbe_ty, QbeType::I64 | QbeType::Ptr);
                 let a = self.operand_scalar(&args[0]);
                 let b = self.operand_scalar(&args[1]);
                 let a = if wide {
@@ -4983,7 +4983,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 } else {
                     let qbe_ty = self.qbe_type_of(ty);
                     let width = self.layout_of(ty).size.bytes() * 8;
-                    let wide = qbe_ty == QbeType::I64;
+                    let wide = matches!(qbe_ty, QbeType::I64 | QbeType::Ptr);
                     let a = self.operand_scalar(&args[0]);
                     let a = if wide {
                         cast::canon_to_l(self.f, a, qbe_ty, false)
@@ -5454,7 +5454,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                     let qbe_ty = self.qbe_type_of(ty);
                     let width = self.layout_of(ty).size.bytes() * 8;
                     let val = self.codegen_binop(op, &args[0], &args[1], ty);
-                    let wide = qbe_ty == QbeType::I64;
+                    let wide = matches!(qbe_ty, QbeType::I64 | QbeType::Ptr);
                     let a = self.operand_scalar(&args[0]);
                     let a = if wide {
                         cast::canon_to_l(self.f, a, qbe_ty, signed)
@@ -5525,7 +5525,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 let ty = self.operand_ty(&args[0]);
                 let qbe_ty = self.qbe_type_of(ty);
                 let signed = common::ty_is_signed(ty);
-                let wide = qbe_ty == QbeType::I64;
+                let wide = matches!(qbe_ty, QbeType::I64 | QbeType::Ptr);
                 let a = self.operand_scalar(&args[0]);
                 let b = self.operand_scalar(&args[1]);
                 let is_max = name == "integer_max";
