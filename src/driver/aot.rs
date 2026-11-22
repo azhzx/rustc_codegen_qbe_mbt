@@ -53,6 +53,7 @@ fn emit_module(
     name: String,
 ) -> Result<CompiledModule, String> {
     let weak_symbols = module.weak_symbols.clone();
+    let global_asm = module.global_asm.clone();
     let mut il = module.emit_il();
     if il.trim().is_empty() {
         // A codegen unit can legitimately contain no functions (empty crate,
@@ -92,7 +93,13 @@ fn emit_module(
     // The direct object writer does not implement Mach-O TLS sections yet.
     // Modules that reference thread-local data go through QBE's assembly
     // emitter and the system assembler instead.
-    if il.contains("thread ") || il.contains("section \"") || !weak_symbols.is_empty() {
+    let needs_atomic_lock = il.contains("__qbe_mbt_atomic_lock");
+    if il.contains("thread ")
+        || il.contains("section \"")
+        || needs_atomic_lock
+        || !global_asm.is_empty()
+        || !weak_symbols.is_empty()
+    {
         let asm = qbe_mbt_ffi::compile_asm(&il, "m")
             .map_err(|e| format!("qbe.mbt assembly emission failed:\n{e}\n--- IL ---\n{il}"))?;
         // QBE quotes section names; the Mach-O assembler wants them bare.
@@ -108,11 +115,17 @@ fn emit_module(
             .collect::<Vec<_>>()
             .join("\n");
         asm.push('\n');
+        asm.push_str(&global_asm);
         let mut weak_directives = String::new();
         for symbol in &weak_symbols {
             weak_directives.push_str(&format!(".weak_definition _{symbol}\n"));
         }
-        let asm = format!("{weak_directives}{asm}");
+        let lock_comm = if needs_atomic_lock {
+            ".comm ___qbe_mbt_atomic_lock,4,2\n"
+        } else {
+            ""
+        };
+        let asm = format!("{weak_directives}{lock_comm}{asm}");
         let asm_path = tmp_file.with_extension("s");
         std::fs::write(&asm_path, &asm)
             .map_err(|err| format!("error writing assembly file {}: {err}", asm_path.display()))?;
@@ -178,10 +191,26 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
                 }
                 crate::constant::codegen_static(&mut cx, def_id);
             }
-            MonoItem::GlobalAsm(_item_id) => {
-                // FIXME(qbe-mbt): global_asm! support (assemble with the system
-                // clang and feed the extra object to the linker), M4.
-                unimplemented!("qbe-mbt: global_asm! is not supported yet");
+            MonoItem::GlobalAsm(item_id) => {
+                if cgu.is_primary() {
+                    let item = tcx.hir_item(item_id);
+                    if let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind {
+                        let mut text = String::new();
+                        for piece in asm.template {
+                            match piece {
+                                rustc_ast::InlineAsmTemplatePiece::String(s) => {
+                                    text.push_str(s);
+                                }
+                                rustc_ast::InlineAsmTemplatePiece::Placeholder { .. } => {
+                                    tcx.sess.dcx().fatal(
+                                        "qbe-mbt: global_asm! placeholders are not supported yet",
+                                    )
+                                }
+                            }
+                        }
+                        cx.module.add_global_asm(&text);
+                    }
+                }
             }
         }
     }

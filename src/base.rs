@@ -4176,6 +4176,44 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
         self.f.emit_call("OSMemoryBarrier", None, &[]);
     }
 
+    fn atomic_spin_lock(&mut self) {
+        let lock = QbeValue::Global("__qbe_mbt_atomic_lock".into());
+        let header = self.f.new_block();
+        let done = self.f.new_block();
+        let retry = self.f.new_block();
+        self.f.jmp(header);
+        self.f.switch_to_block(header);
+        let ok = self
+            .f
+            .emit_call(
+                "OSAtomicCompareAndSwap32Barrier",
+                Some(QbeType::I32),
+                &[
+                    (QbeType::I32, QbeValue::Int(0)),
+                    (QbeType::I32, QbeValue::Int(1)),
+                    (QbeType::Ptr, lock),
+                ],
+            )
+            .unwrap();
+        self.f.jnz(ok, done, retry);
+        self.f.switch_to_block(retry);
+        self.f.jmp(header);
+        self.f.switch_to_block(done);
+    }
+
+    fn atomic_spin_unlock(&mut self) {
+        let lock = QbeValue::Global("__qbe_mbt_atomic_lock".into());
+        self.f.emit_call(
+            "OSAtomicCompareAndSwap32Barrier",
+            Some(QbeType::I32),
+            &[
+                (QbeType::I32, QbeValue::Int(1)),
+                (QbeType::I32, QbeValue::Int(0)),
+                (QbeType::Ptr, lock),
+            ],
+        );
+    }
+
     fn atomic_cas(
         &mut self,
         ptr: QbeValue,
@@ -4820,6 +4858,7 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                 };
                 if self.is_i128_ty(pointee) {
                     let ptr = self.operand_scalar(&args[0]);
+                    self.atomic_spin_lock();
                     match name {
                         "atomic_load" => {
                             let (lo, hi) = self.load_i128(ptr);
@@ -4870,10 +4909,73 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                             self.store_typed(addr1, QbeType::I8, eq);
                         }
                         "atomic_fence" => {}
+                        n if n.starts_with("atomic_") => {
+                            let rhs_addr = self.operand_i128(&args[1]);
+                            let (rlo, rhi) = self.load_i128(rhs_addr);
+                            let (olo, ohi) = self.load_i128(ptr.clone());
+                            let olo_old = olo.clone();
+                            let ohi_old = ohi.clone();
+                            let (nlo, nhi) = match n {
+                                "atomic_add" | "atomic_xadd" => {
+                                    let lo = self.f.emit_bin("add", QbeType::I64, olo.clone(), rlo);
+                                    let carry = self.f.emit_bin(
+                                        "cultl",
+                                        QbeType::I32,
+                                        lo.clone(),
+                                        olo.clone(),
+                                    );
+                                    let carry = cast::int_to_int(
+                                        self.f,
+                                        carry,
+                                        QbeType::I32,
+                                        QbeType::I64,
+                                        false,
+                                    );
+                                    let hi = self.f.emit_bin("add", QbeType::I64, ohi, rhi);
+                                    let hi = self.f.emit_bin("add", QbeType::I64, hi, carry);
+                                    (lo, hi)
+                                }
+                                "atomic_sub" | "atomic_xsub" => {
+                                    let rlo_copy = rlo.clone();
+                                    let lo = self.f.emit_bin("sub", QbeType::I64, olo.clone(), rlo);
+                                    let borrow =
+                                        self.f.emit_bin("cultl", QbeType::I32, olo, rlo_copy);
+                                    let borrow = cast::int_to_int(
+                                        self.f,
+                                        borrow,
+                                        QbeType::I32,
+                                        QbeType::I64,
+                                        false,
+                                    );
+                                    let hi = self.f.emit_bin("sub", QbeType::I64, ohi, rhi);
+                                    let hi = self.f.emit_bin("sub", QbeType::I64, hi, borrow);
+                                    (lo, hi)
+                                }
+                                "atomic_and" => (
+                                    self.f.emit_bin("and", QbeType::I64, olo, rlo),
+                                    self.f.emit_bin("and", QbeType::I64, ohi, rhi),
+                                ),
+                                "atomic_or" => (
+                                    self.f.emit_bin("or", QbeType::I64, olo, rlo),
+                                    self.f.emit_bin("or", QbeType::I64, ohi, rhi),
+                                ),
+                                "atomic_xor" => (
+                                    self.f.emit_bin("xor", QbeType::I64, olo, rlo),
+                                    self.f.emit_bin("xor", QbeType::I64, ohi, rhi),
+                                ),
+                                other => self.fatal(format!(
+                                    "qbe-mbt: {other} on i128 is not implemented yet (M4)"
+                                )),
+                            };
+                            self.store_i128(ptr, nlo, nhi);
+                            let (dest_addr, _) = self.place_addr(destination);
+                            self.store_i128(dest_addr, olo_old, ohi_old);
+                        }
                         other => self.fatal(format!(
                             "qbe-mbt: {other} on i128 is not implemented yet (M4)"
                         )),
                     }
+                    self.atomic_spin_unlock();
                     match target {
                         Some(t) => {
                             let b = self.blocks[t.index()];

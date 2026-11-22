@@ -432,6 +432,8 @@ pub struct QbeModule {
     data: String,
     /// Symbols that need a weak definition in the emitted object.
     pub weak_symbols: Vec<String>,
+    /// Raw assembly from global_asm! emitted by the primary CGU.
+    pub global_asm: String,
 }
 
 impl QbeModule {
@@ -441,6 +443,7 @@ impl QbeModule {
             functions: Vec::new(),
             data: String::new(),
             weak_symbols: Vec::new(),
+            global_asm: String::new(),
         }
     }
 
@@ -468,6 +471,13 @@ impl QbeModule {
     pub fn mark_weak(&mut self, symbol: &str) {
         if !self.weak_symbols.iter().any(|s| s == symbol) {
             self.weak_symbols.push(symbol.to_owned());
+        }
+    }
+
+    pub fn add_global_asm(&mut self, text: &str) {
+        self.global_asm.push_str(text);
+        if !text.ends_with('\n') {
+            self.global_asm.push('\n');
         }
     }
 
