@@ -108,9 +108,11 @@ fn emit_module(
             .collect::<Vec<_>>()
             .join("\n");
         asm.push('\n');
+        let mut weak_directives = String::new();
         for symbol in &weak_symbols {
-            asm.push_str(&format!(".weak_definition _{symbol}\n"));
+            weak_directives.push_str(&format!(".weak_definition _{symbol}\n"));
         }
+        let asm = format!("{weak_directives}{asm}");
         let asm_path = tmp_file.with_extension("s");
         std::fs::write(&asm_path, &asm)
             .map_err(|err| format!("error writing assembly file {}: {err}", asm_path.display()))?;
