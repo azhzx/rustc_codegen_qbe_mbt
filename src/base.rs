@@ -3052,7 +3052,16 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
                         return self.operand_scalar(ops.iter().next().unwrap());
                     }
                     return match &layout.variants {
-                        rustc_abi::Variants::Single { .. } => QbeValue::Int(0),
+                        rustc_abi::Variants::Single { .. } => {
+                            let mut value = QbeValue::Int(0);
+                            for op in ops.iter() {
+                                if !self.layout_of(self.operand_ty(op)).is_zst() {
+                                    value = self.operand_scalar(op);
+                                    break;
+                                }
+                            }
+                            value
+                        }
                         rustc_abi::Variants::Multiple {
                             tag_encoding: rustc_abi::TagEncoding::Direct,
                             ..
@@ -3478,6 +3487,17 @@ impl<'a, 'tcx> FunctionCx<'a, 'tcx> {
             mir::BinOp::Offset => {
                 let a = va;
                 let b_l = cast::canon_to_l(self.f, vb, self.qbe_type_of(self.operand_ty(b)), true);
+                let pointee = match operand_ty.kind() {
+                    ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => *pointee,
+                    other => self.fatal(format!("qbe-mbt: offset on non-pointer {other:?}")),
+                };
+                let elem_size = self.layout_of(pointee).size.bytes();
+                let b_l = if elem_size == 1 {
+                    b_l
+                } else {
+                    self.f
+                        .emit_bin("mul", QbeType::I64, b_l, QbeValue::Int(elem_size as i64))
+                };
                 self.f.emit_bin("add", QbeType::Ptr, a, b_l)
             }
             other => self.fatal(format!(
