@@ -23,6 +23,10 @@ jobs:
           curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
 
+      - name: Sync MoonBit dependencies
+        working-directory: vendor/qbe.mbt
+        run: moon update
+
       - name: Build backend
         run: ./y.sh build
 
