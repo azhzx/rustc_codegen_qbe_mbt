@@ -85,6 +85,12 @@ case "$cmd" in
         (cd "$root/qbe-mbt-ffi" && cargo test)
         "$root/tests/run.sh"
         "$root/tests/emit.sh"
+        # panic=unwind needs its own sysroot; skip loudly when it is absent.
+        if [ -d "$root/dist/sysroot-unwind" ]; then
+            "$root/tests/unwind/run.sh"
+        else
+            echo "tests/unwind: skipped (no dist/sysroot-unwind; run scripts/sysroot-unwind.sh)"
+        fi
         ;;
     fmt)
         (cd "$root" && cargo fmt)

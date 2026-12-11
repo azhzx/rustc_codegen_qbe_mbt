@@ -84,7 +84,16 @@ impl ConstantCx {
     /// Reference a static, emitting its definition later.
     pub(crate) fn add_static(&mut self, tcx: TyCtxt<'_>, def_id: DefId) -> String {
         let symbol = self.static_symbol(tcx, def_id);
-        self.todo.push(TodoItem::Static(def_id));
+        // A Rust `static` is defined exactly once in the whole build, by the crate
+        // that declares it. Referencing one from another crate must leave it
+        // undefined so the linker resolves it: emitting a local copy produced
+        // duplicate symbols (core's OS_FUNCTIONS vs libstd, proc_macro's
+        // BRIDGE_STATE vs libproc_macro) and could bind the wrong copy.
+        // An `extern` static has no initializer at all (its definition lives in a
+        // C library), and asking rustc for one ICEs in type checking.
+        if def_id.krate == LOCAL_CRATE && !tcx.is_foreign_item(def_id) {
+            self.todo.push(TodoItem::Static(def_id));
+        }
         symbol
     }
 

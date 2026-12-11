@@ -30,6 +30,7 @@ extern "C" {
 
     // include/qbe_builder.h
     fn qbe_compile_asm(il: MbBytes, gas: MbBytes) -> MbBytes;
+    fn qbe_compile_asm_debug(il: MbBytes, flags: MbBytes) -> MbBytes;
     fn qbe_compile_object(il: MbBytes) -> MbBytes;
 }
 
@@ -81,6 +82,24 @@ pub fn compile_asm(il: &str, gas: &str) -> Result<String, String> {
     let out = with_bytes(il.as_bytes(), |il_b| {
         with_bytes(gas.as_bytes(), |gas_b| unsafe {
             qbe_compile_asm(il_b, gas_b)
+        })
+    });
+    let bytes = take_bytes(out);
+    if bytes.is_empty() {
+        Err(last_error())
+    } else {
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// Compile QBE IL text and return the per-pass IL dump selected by QBE's -d
+/// flags (for example "p", "a", "i", "r"). Diagnostic only.
+pub fn compile_asm_debug(il: &str, flags: &str) -> Result<String, String> {
+    ensure_init();
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = with_bytes(il.as_bytes(), |il_b| {
+        with_bytes(flags.as_bytes(), |flags_b| unsafe {
+            qbe_compile_asm_debug(il_b, flags_b)
         })
     });
     let bytes = take_bytes(out);
@@ -151,4 +170,26 @@ mod tests {
             h.join().unwrap();
         }
     }
+}
+
+extern "C" {
+    fn qbe_dump_cfg(il: MbBytes) -> MbBytes;
+}
+
+/// Diagnostic: describe the parsed control-flow graph of every function.
+pub fn dump_cfg(il: &str) -> String {
+    ensure_init();
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = with_bytes(il.as_bytes(), |il_b| unsafe { qbe_dump_cfg(il_b) });
+    String::from_utf8_lossy(&take_bytes(out)).into_owned()
+}
+
+extern "C" {
+    fn qbe_set_ssa_dbg(on: i32);
+}
+
+/// Diagnostic: enable per-stage tracing of the QBE pipeline.
+pub fn set_ssa_dbg(on: bool) {
+    ensure_init();
+    unsafe { qbe_set_ssa_dbg(if on { 1 } else { 0 }) };
 }

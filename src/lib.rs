@@ -47,6 +47,7 @@ mod cast;
 mod common;
 mod constant;
 mod driver;
+mod eh_shim;
 mod linkage;
 mod module;
 mod prelude;

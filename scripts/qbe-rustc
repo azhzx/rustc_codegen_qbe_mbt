@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Run the real rustc with the QBE backend and this repo's self-hosted std.
+#
+#   scripts/qbe-rustc hello.rs -o hello && ./hello
+#   scripts/qbe-rustc --crate-type=staticlib -o libfoo.a foo.rs
+#
+# Environment:
+#   QBE_SYSROOT          sysroot to compile against (default: dist/sysroot-unwind
+#                        when present, else dist/sysroot)
+#   QBE_PANIC            unwind|abort (default follows the sysroot)
+#   QBE_RUSTFLAGS_EXTRA  extra flags appended after the defaults
+#   QBE_REAL_RUSTC       the host rustc to drive (default: nightly-2026-11-20)
+set -euo pipefail
+# Resolve the backend, the self-hosted sysroot and the panic strategy once so
+# every entry point agrees on them.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+
+sysroot="${QBE_SYSROOT:-}"
+if [ -z "$sysroot" ]; then
+    if [ -d "$root/dist/sysroot-unwind" ]; then
+        sysroot="$root/dist/sysroot-unwind"
+    else
+        sysroot="$root/dist/sysroot"
+    fi
+fi
+
+panic="${QBE_PANIC:-}"
+if [ -z "$panic" ]; then
+    # ./y.sh sysroot builds with -Cpanic=immediate-abort while
+    # scripts/sysroot-unwind.sh builds with -Cpanic=unwind; the crate panic
+    # strategy has to match whichever sysroot it links against.
+    case "$sysroot" in
+        *-unwind) panic=unwind ;;
+        *) panic=immediate-abort ;;
+    esac
+fi
+
+backend="$root/target/debug/librustc_codegen_qbe_mbt.dylib"
+[ -f "$backend" ] || { echo "qbe: missing $backend; run ./y.sh build" >&2; exit 1; }
+[ -x "$root/dist/rustc-qbe" ] || { echo "qbe: missing dist/rustc-qbe; run ./y.sh dist" >&2; exit 1; }
+[ -d "$sysroot" ] || { echo "qbe: missing $sysroot; run ./y.sh sysroot or scripts/sysroot-unwind.sh" >&2; exit 1; }
+
+export QBE_REAL_RUSTC="${QBE_REAL_RUSTC:-$(rustup which --toolchain nightly-2026-11-20 rustc)}"
+export QBE_MBT_BACKEND="$backend"
+
+# -Ccodegen-units=1 is required (multi-CGU builds link-fail, see
+# docs/limitations.md), overflow checks are disabled because the codegen does
+# not implement them yet, and panic=unwind needs libc++abi for the personality.
+flags="--sysroot=$sysroot -Zunstable-options -Cpanic=$panic -Cdebug-assertions=off -Coverflow-checks=off -Ccodegen-units=1"
+if [ "$panic" = unwind ]; then
+    flags="$flags -Clink-arg=-lc++abi"
+fi
+if [ -n "${QBE_RUSTFLAGS_EXTRA:-}" ]; then
+    flags="$flags ${QBE_RUSTFLAGS_EXTRA}"
+fi
+
+# shellcheck disable=SC2086
+exec "$root/dist/rustc-qbe" $flags "$@"

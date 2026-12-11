@@ -1,0 +1,9 @@
+[package]
+name = "pm_smoke_user"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pm_smoke_macros = { path = "../macros" }
+
+[workspace]

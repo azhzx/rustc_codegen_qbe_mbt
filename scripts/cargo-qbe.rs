@@ -3,8 +3,9 @@
 //! Mirrors cg_clif's scripts/cargo-clif.rs: it points RUSTC at the rustc-qbe
 //! wrapper and records the real rustc in QBE_REAL_RUSTC.
 //!
-//! FIXME(qbe-mbt): cg_clif additionally sets RUSTFLAGS for its custom sysroot.
-//! That needs M3; without it this wrapper only builds no_std crates.
+//! It also forces cargo's host/target artifact split so build scripts and proc
+//! macros are compiled by the host compiler against the host std, while the
+//! target code uses the self-hosted sysroot and the QBE backend.
 
 use std::env;
 use std::ffi::OsString;
@@ -28,7 +29,23 @@ fn main() -> ExitCode {
     let real = env::var_os("QBE_REAL_RUSTC").unwrap_or_else(|| OsString::from("rustc"));
     let mut cmd = Command::new(env::var_os("CARGO_REAL").unwrap_or_else(|| OsString::from("cargo")));
     cmd.env("RUSTC", &wrapper);
-    cmd.env("QBE_REAL_RUSTC", real);
+    cmd.env("QBE_REAL_RUSTC", &real);
+
+    // Force cargo's host/target artifact split even though the target is the
+    // host triple. Host tools (build scripts, proc macros and their deps) are
+    // then compiled without --target and rustc-qbe gives them the host std;
+    // target code keeps the self-hosted sysroot and the QBE backend.
+    if env::var_os("CARGO_BUILD_TARGET").is_none() {
+        if let Ok(out) = Command::new(&real).arg("-vV").output() {
+            if let Some(host) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("host: "))
+            {
+                cmd.env("CARGO_BUILD_TARGET", host.trim());
+            }
+        }
+    }
+    cmd.env("QBE_MBT_HOST_SPLIT", "1");
     // If y.sh sysroot installed one next to this binary, compile against it.
     if let Some(dir) = exe.parent() {
         let sysroot = dir.join("sysroot");

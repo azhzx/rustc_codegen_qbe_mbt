@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Run cargo with the QBE backend and this repo's self-hosted std.
+#
+#   scripts/qbe-cargo build            # inside any cargo project
+#   scripts/qbe-cargo run
+#   scripts/qbe-cargo test
+#
+# Environment: same as scripts/qbe-rustc.
+set -euo pipefail
+# Resolve the backend, the self-hosted sysroot and the panic strategy once so
+# every entry point agrees on them.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+
+sysroot="${QBE_SYSROOT:-}"
+if [ -z "$sysroot" ]; then
+    if [ -d "$root/dist/sysroot-unwind" ]; then
+        sysroot="$root/dist/sysroot-unwind"
+    else
+        sysroot="$root/dist/sysroot"
+    fi
+fi
+
+panic="${QBE_PANIC:-}"
+if [ -z "$panic" ]; then
+    # ./y.sh sysroot builds with -Cpanic=immediate-abort while
+    # scripts/sysroot-unwind.sh builds with -Cpanic=unwind; the crate panic
+    # strategy has to match whichever sysroot it links against.
+    case "$sysroot" in
+        *-unwind) panic=unwind ;;
+        *) panic=immediate-abort ;;
+    esac
+fi
+
+backend="$root/target/debug/librustc_codegen_qbe_mbt.dylib"
+[ -f "$backend" ] || { echo "qbe: missing $backend; run ./y.sh build" >&2; exit 1; }
+[ -x "$root/dist/rustc-qbe" ] || { echo "qbe: missing dist/rustc-qbe; run ./y.sh dist" >&2; exit 1; }
+[ -d "$sysroot" ] || { echo "qbe: missing $sysroot; run ./y.sh sysroot or scripts/sysroot-unwind.sh" >&2; exit 1; }
+
+export QBE_REAL_RUSTC="${QBE_REAL_RUSTC:-$(rustup which --toolchain nightly-2026-11-20 rustc)}"
+export QBE_MBT_BACKEND="$backend"
+
+# Force cargo's normal host/target artifact split even though the target is the
+# host triple. Build scripts and proc macros are then built for the host with
+# the host std (the wrapper detects the missing --target), while the code under
+# test is built for the target with this backend and the self-hosted sysroot.
+# Without the split, a crate shared by a proc macro and runtime code (phf_shared
+# is the first one leafc hits) can only have one std, and the proc-macro side
+# loses.
+if [ -z "${CARGO_BUILD_TARGET:-}" ]; then
+    CARGO_BUILD_TARGET="$("$QBE_REAL_RUSTC" -vV | sed -n 's/^host: //p')"
+    export CARGO_BUILD_TARGET
+fi
+export QBE_MBT_HOST_SPLIT=1
+
+# -Ccodegen-units=1 is required (multi-CGU builds link-fail, see
+# docs/limitations.md), overflow checks are disabled because the codegen does
+# not implement them yet, and panic=unwind needs libc++abi for the personality.
+flags="--sysroot=$sysroot -Zunstable-options -Cpanic=$panic -Cdebug-assertions=off -Coverflow-checks=off -Ccodegen-units=1"
+if [ "$panic" = unwind ]; then
+    flags="$flags -Clink-arg=-lc++abi"
+fi
+if [ -n "${QBE_RUSTFLAGS_EXTRA:-}" ]; then
+    flags="$flags ${QBE_RUSTFLAGS_EXTRA}"
+fi
+
+export RUSTC="$root/dist/rustc-qbe"
+export RUSTFLAGS="$flags"
+exec "${CARGO:-$(rustup which --toolchain nightly-2026-11-20 cargo)}" "$@"

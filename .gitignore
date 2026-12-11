@@ -5,3 +5,5 @@ target/
 *.dylib
 .DS_Store
 __pycache__/
+# rustc crash dumps
+rustc-ice-*.txt

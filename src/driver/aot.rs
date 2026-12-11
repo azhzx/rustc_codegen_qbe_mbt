@@ -46,6 +46,22 @@ fn make_module(tcx: TyCtxt<'_>, cgu_name: &str) -> AotModule {
     }
 }
 
+/// Mach-O thread-local address helper.
+///
+/// A thread symbol names the variable's TLV descriptor in __thread_vars; the
+/// descriptor's first word is the bootstrap routine, which maps the descriptor
+/// to the calling thread's copy. Keeping that in an assembly helper makes the
+/// call visible to QBE's register allocation (an inline sequence in the
+/// emitter would clobber caller-saved registers behind its back).
+const TLS_ADDR_SHIM_ASM: &str = r#"
+.section __TEXT,__text,regular,pure_instructions
+.align 2
+.weak_definition __qbe_mbt_tls_addr
+__qbe_mbt_tls_addr:
+	ldr	x8, [x0]
+	br	x8
+"#;
+
 fn emit_module(
     output_filenames: &OutputFilenames,
     module: crate::module::QbeModule,
@@ -55,6 +71,7 @@ fn emit_module(
     let weak_symbols = module.weak_symbols.clone();
     let global_asm = module.global_asm.clone();
     let c_wrappers = module.c_wrappers.clone();
+    let cpp_wrappers = module.cpp_wrappers.clone();
     let mut il = module.emit_il();
     if il.trim().is_empty() {
         // A codegen unit can legitimately contain no functions (empty crate,
@@ -95,8 +112,32 @@ fn emit_module(
     // Modules that reference thread-local data go through QBE's assembly
     // emitter and the system assembler instead.
     let needs_atomic_lock = il.contains("__qbe_mbt_atomic_lock");
+    // Modules with unwindable calls need an LSDA, which only the GAS emitter
+    // writes (the direct object writer has no `__gcc_except_tab` support).
+    if let Some(flags) = std::env::var_os("QBE_MBT_DUMP_PASS") {
+        let flags = flags.to_string_lossy().into_owned();
+        match qbe_mbt_ffi::compile_asm_debug(&il, &flags) {
+            Ok(text) => {
+                let path = std::env::var_os("QBE_MBT_DUMP_PASS_OUT")
+                    .map(|p| std::path::PathBuf::from(p))
+                    .unwrap_or_else(|| std::env::temp_dir().join("qbe_passes.txt"));
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                {
+                    let _ = f.write_all(text.as_bytes());
+                }
+                eprintln!("qbe-mbt: per-pass IL written to {}", path.display());
+            }
+            Err(e) => eprintln!("qbe-mbt: per-pass dump failed: {e}"),
+        }
+    }
     if il.contains("thread ")
         || il.contains("section \"")
+        || il.contains("dbgloc")
+        || il.contains("unwind @")
         || needs_atomic_lock
         || !global_asm.is_empty()
         || !weak_symbols.is_empty()
@@ -117,6 +158,16 @@ fn emit_module(
             .join("\n");
         asm.push('\n');
         asm.push_str(&global_asm);
+        if il.contains("$__rust_try") {
+            asm.push('\n');
+            asm.push_str(crate::eh_shim::RUST_TRY_SHIM_ASM);
+            asm.push('\n');
+        }
+        if il.contains("$_qbe_mbt_tls_addr") {
+            asm.push('\n');
+            asm.push_str(TLS_ADDR_SHIM_ASM);
+            asm.push('\n');
+        }
         let mut weak_directives = String::new();
         for symbol in &weak_symbols {
             weak_directives.push_str(&format!(".weak_definition _{symbol}\n"));
@@ -127,6 +178,9 @@ fn emit_module(
             ""
         };
         let asm = format!("{weak_directives}{lock_comm}{asm}");
+        if let Some(p) = std::env::var_os("QBE_MBT_SAVE_ASM") {
+            let _ = std::fs::write(&p, &asm);
+        }
         let asm_path = tmp_file.with_extension("s");
         std::fs::write(&asm_path, &asm)
             .map_err(|err| format!("error writing assembly file {}: {err}", asm_path.display()))?;
@@ -197,6 +251,48 @@ fn emit_module(
         }
         std::fs::rename(&merged, &tmp_file)
             .map_err(|e| format!("replace object with merged object: {e}"))?;
+    }
+
+    if !cpp_wrappers.is_empty() {
+        let cpp_path = tmp_file.with_extension("wrap.cpp");
+        let o_path = tmp_file.with_extension("wrapcpp.o");
+        let merged = tmp_file.with_extension("mergedcpp.o");
+        let mut src = String::new();
+        for wrapper in &cpp_wrappers {
+            src.push_str(wrapper);
+            src.push('\n');
+        }
+        std::fs::write(&cpp_path, &src).map_err(|e| format!("write C++ wrapper: {e}"))?;
+        let cxx = std::env::var_os("CXX").unwrap_or_else(|| "/usr/bin/clang++".into());
+        let output = std::process::Command::new(&cxx)
+            .args(["-c", "-O2", "-fexceptions", "-o"])
+            .arg(&o_path)
+            .arg(&cpp_path)
+            .output()
+            .map_err(|e| format!("run C++ compiler for wrappers: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "C++ wrapper compile failed:\n{}\n--- source ---\n{src}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let ld = std::env::var_os("LD").unwrap_or_else(|| "/usr/bin/ld".into());
+        let output = std::process::Command::new(&ld)
+            .arg("-r")
+            .arg("-o")
+            .arg(&merged)
+            .arg(&tmp_file)
+            .arg(&o_path)
+            .output()
+            .map_err(|e| format!("ld -r for cpp wrappers: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "ld -r (cpp) failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        std::fs::rename(&merged, &tmp_file)
+            .map_err(|e| format!("replace object with cpp merged object: {e}"))?;
     }
 
     Ok(CompiledModule {
@@ -271,6 +367,10 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
     // Vtable constants reference drop glue shims that are not always in the
     // mono-item list. Emit any missing local drop glue until the data set stops
     // growing.
+    // Instances reached from the bodies of the extra instances below. Their
+    // callees are not in the mono-item list either, so they are followed the
+    // same way until nothing new shows up.
+    let mut pending_callees: Vec<ty::Instance<'_>> = Vec::new();
     loop {
         let mut added = false;
         let pending: Vec<_> = cx.pending_drop_glue.borrow_mut().drain(..).collect();
@@ -293,7 +393,22 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
                 }
                 _ => false,
             };
-            if codegen_missing && !cx.module.contains_function(&symbol) {
+            // Only lower instances whose body this crate can actually see. A
+            // foreign, non-#[inline], non-generic *item* has no MIR in its rmeta
+            // (asking for it is an ICE); its symbol already comes from that
+            // crate's rlib. Shim bodies are synthesized on demand, so they are
+            // always available.
+            let mir_available = match instance.def {
+                ty::InstanceKind::Item(def_id) => tcx.is_mir_available(def_id),
+                ty::InstanceKind::Intrinsic(_) | ty::InstanceKind::LlvmIntrinsic(_) => false,
+                _ => true,
+            };
+            if codegen_missing && mir_available && !cx.module.contains_function(&symbol) {
+                pending_callees.extend(crate::base::callees_of(
+                    tcx,
+                    instance,
+                    tcx.instance_mir(instance.def),
+                ));
                 crate::base::codegen_fn(&mut cx, instance);
                 added = true;
             }
@@ -303,18 +418,54 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
             let codegen_missing = match instance.def {
                 ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)) => false,
                 ty::InstanceKind::Shim(_) => true,
-                ty::InstanceKind::Item(def_id) => {
-                    tcx.def_kind(def_id) == rustc_hir::def::DefKind::Closure
-                }
+                ty::InstanceKind::Item(_) => true,
                 _ => false,
             };
-            if codegen_missing {
+            let mir_available = match instance.def {
+                ty::InstanceKind::Item(def_id) => tcx.is_mir_available(def_id),
+                ty::InstanceKind::Intrinsic(_) | ty::InstanceKind::LlvmIntrinsic(_) => false,
+                _ => true,
+            };
+            if codegen_missing && mir_available {
                 let symbol = tcx.symbol_name(instance).name.to_string();
                 if !cx.module.contains_function(&symbol) {
+                    pending_callees.extend(crate::base::callees_of(
+                        tcx,
+                        instance,
+                        tcx.instance_mir(instance.def),
+                    ));
                     crate::base::codegen_fn(&mut cx, instance);
+                    // A function reached only from data we synthesised (a vtable
+                    // for an unsizing coercion, for example) may also be emitted
+                    // by another rlib; weak linkage lets that definition win
+                    // instead of reporting a duplicate symbol.
+                    cx.module.mark_weak(&symbol);
                     added = true;
                 }
             }
+        }
+        // Callees of the instances added above: anything still missing has to
+        // be lowered here too, because no other CGU will provide it.
+        for instance in std::mem::take(&mut pending_callees) {
+            let mir_available = match instance.def {
+                ty::InstanceKind::Item(def_id) => tcx.is_mir_available(def_id),
+                ty::InstanceKind::Intrinsic(_) | ty::InstanceKind::LlvmIntrinsic(_) => false,
+                _ => true,
+            };
+            if !mir_available {
+                continue;
+            }
+            let symbol = tcx.symbol_name(instance).name.to_string();
+            if cx.module.contains_function(&symbol) {
+                continue;
+            }
+            pending_callees.extend(crate::base::callees_of(
+                tcx,
+                instance,
+                tcx.instance_mir(instance.def),
+            ));
+            crate::base::codegen_fn(&mut cx, instance);
+            added = true;
         }
         if !added {
             break;
@@ -330,6 +481,11 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
 
     let wrappers = cx.c_wrappers.borrow().clone();
     cx.module.c_wrappers.extend(wrappers);
+    let _ = &cx.module.cpp_wrappers;
+    let types = std::mem::take(&mut *cx.pending_types.borrow_mut());
+    for (name, body) in &types {
+        cx.module.add_type(name, body);
+    }
     AotModule {
         producer: make_module(tcx, "").producer,
         module: cx.module,

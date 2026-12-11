@@ -87,7 +87,19 @@ pub struct QbeFunction {
     pub export: bool,
     pub section: Option<String>,
     pub ret_ty: Option<QbeType>,
+    /// If Some, the return is an aggregate passed via QBE `:type` (the value
+    /// name, without the leading colon). The IL result is still an `l` pointer.
+    pub ret_agg: Option<String>,
     pub params: Vec<(String, QbeType)>,
+    /// Per-parameter aggregate class override: Some(name) renders the param as
+    /// `:name %p` in the signature (still an `l` pointer value).
+    pub param_aggs: Vec<Option<String>>,
+    /// Whether this is a C-variadic function (signature ends with `...`).
+    pub vararg: bool,
+    /// Source file for this function's `dbgloc` (emitted as a top-level
+    /// `dbgfile` before the function when debug info is on).
+    pub dbg_file: Option<String>,
+    last_dbg: Option<(u32, u32)>,
     values: Vec<QbeType>,
     blocks: Vec<QbeBlock>,
     lines: Vec<Line>,
@@ -110,6 +122,11 @@ impl QbeFunction {
             export,
             section: None,
             ret_ty,
+            ret_agg: None,
+            param_aggs: vec![None; params.len()],
+            vararg: false,
+            dbg_file: None,
+            last_dbg: None,
             params,
             values: Vec::new(),
             blocks: Vec::new(),
@@ -190,8 +207,38 @@ impl QbeFunction {
         });
     }
 
+    /// Emit a `dbgloc LINE, COL` instruction (1-based line, 0=unknown col) in the
+    /// current block, deduplicating consecutive identical locations. Runs
+    /// through the SSA passes as a no-result instruction and feeds the GAS
+    /// `.loc` directive.
+    pub fn emit_dbgloc(&mut self, line: u32, col: u32) {
+        if self.last_dbg == Some((line, col)) {
+            return;
+        }
+        self.last_dbg = Some((line, col));
+        self.emit_raw(format!("	dbgloc {line}, {col}"));
+    }
+
     /// Emit "to =cls op a1, a2".
     pub fn emit_bin(&mut self, op: &str, ty: QbeType, a1: QbeValue, a2: QbeValue) -> QbeValue {
+        if std::env::var_os("QBE_MBT_DBG_BADCMP").is_some()
+            && (op == "ceql" || op == "cnel" || op == "csltl" || op == "cultl")
+        {
+            let wa = matches!(
+                self.value_type(a1.clone()),
+                QbeType::I8 | QbeType::I16 | QbeType::I32
+            );
+            let wb = matches!(
+                self.value_type(a2.clone()),
+                QbeType::I8 | QbeType::I16 | QbeType::I32
+            );
+            if wa || wb {
+                eprintln!(
+                    "DBG badcmp {op} operand widths wa={wa} wb={wb}\n{}",
+                    std::backtrace::Backtrace::force_capture()
+                );
+            }
+        }
         let to = self.new_temp(ty);
         let tos = self.op_name(&to);
         let a1s = self.op_name(&a1);
@@ -295,24 +342,54 @@ impl QbeFunction {
         ret_ty: Option<QbeType>,
         args: &[(QbeType, QbeValue)],
     ) -> Option<QbeValue> {
+        self.emit_call_eh(callee, ret_ty, args, None)
+    }
+
+    /// `emit_call` with an optional landing-pad label: the call becomes an
+    /// invoke (`call ...() unwind @bN`) so the emitter records it in the
+    /// function's LSDA (panic=unwind only).
+    pub fn emit_call_eh(
+        &mut self,
+        callee: &str,
+        ret_ty: Option<QbeType>,
+        args: &[(QbeType, QbeValue)],
+        unwind: Option<String>,
+    ) -> Option<QbeValue> {
         let arg_str = args
             .iter()
             .map(|(t, v)| format!("{} {}", t.class(), self.op_name(v)))
             .collect::<Vec<_>>()
             .join(", ");
         let sym = String::from("$") + callee;
+        let uh = unwind.map_or_else(String::new, |u| format!(" unwind @{u}"));
         match ret_ty {
             Some(t) => {
                 let to = self.new_temp(t);
                 let tos = self.op_name(&to);
-                self.emit_raw(format!("\t{tos} ={} call {sym}({arg_str})", t.class()));
+                self.emit_raw(format!("\t{tos} ={} call {sym}({arg_str}){uh}", t.class()));
                 Some(to)
             }
             None => {
-                self.emit_raw(format!("\tcall {sym}({arg_str})"));
+                self.emit_raw(format!("\tcall {sym}({arg_str}){uh}"));
                 None
             }
         }
+    }
+
+    /// Emit `%t =l landingpad`: the entry of an unwind landing pad, yielding
+    /// the exception object the platform unwinder left in the first return
+    /// register. Must be the first instruction of the block (it reads x0).
+    pub fn emit_landingpad(&mut self) -> QbeValue {
+        let to = self.new_temp(QbeType::Ptr);
+        let tos = self.op_name(&to);
+        self.emit_raw(format!("\t{tos} =l landingpad"));
+        to
+    }
+
+    /// Emit `resume %v`: keep unwinding with the exception object `v`.
+    pub fn emit_resume(&mut self, v: QbeValue) {
+        let s = self.op_name(&v);
+        self.emit_raw(format!("\tresume {s}"));
     }
 
     /// Emit a native atomic read-modify-write op.
@@ -461,6 +538,83 @@ impl QbeFunction {
         }
     }
 
+    /// Emit a direct call where each argument carries an explicit QBE class
+    /// token that may be an aggregate `:name`. The result class is a plain
+    /// scalar (an aggregate result is an `l` pointer, so pass `Some(I64/Ptr)`).
+    /// Emit a direct call where the result class and each argument carry an
+    /// explicit QBE class token. `ret` is `(il_value_type, class_token)`; for an
+    /// aggregate return the IL value is an `l` pointer and the class token is
+    /// `:tN` (the aggregate type name), so QBE materializes the return
+    /// registers into a temporary whose address is the value.
+    pub fn emit_call_agg(
+        &mut self,
+        callee: &str,
+        ret: Option<(QbeType, String)>,
+        args: &[(String, QbeValue)],
+        unwind: Option<String>,
+    ) -> Option<QbeValue> {
+        let arg_str = args
+            .iter()
+            .map(|(cls, v)| {
+                if cls == "..." {
+                    String::from("...")
+                } else {
+                    format!("{cls} {}", self.op_name(v))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sym = String::from("$") + callee;
+        let uh = unwind.map_or_else(String::new, |u| format!(" unwind @{u}"));
+        match ret {
+            Some((t, cls)) => {
+                let to = self.new_temp(t);
+                let tos = self.op_name(&to);
+                self.emit_raw(format!("	{tos} ={cls} call {sym}({arg_str}){uh}"));
+                Some(to)
+            }
+            None => {
+                self.emit_raw(format!("	call {sym}({arg_str}){uh}"));
+                None
+            }
+        }
+    }
+
+    /// Indirect variant of `emit_call_agg`.
+    pub fn emit_call_indirect_agg(
+        &mut self,
+        callee: QbeValue,
+        ret: Option<(QbeType, String)>,
+        args: &[(String, QbeValue)],
+        unwind: Option<String>,
+    ) -> Option<QbeValue> {
+        let arg_str = args
+            .iter()
+            .map(|(cls, v)| {
+                if cls == "..." {
+                    String::from("...")
+                } else {
+                    format!("{cls} {}", self.op_name(v))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let callee_s = self.op_name(&callee);
+        let uh = unwind.map_or_else(String::new, |u| format!(" unwind @{u}"));
+        match ret {
+            Some((t, cls)) => {
+                let to = self.new_temp(t);
+                let tos = self.op_name(&to);
+                self.emit_raw(format!("	{tos} ={cls} call {callee_s}({arg_str}){uh}"));
+                Some(to)
+            }
+            None => {
+                self.emit_raw(format!("	call {callee_s}({arg_str}){uh}"));
+                None
+            }
+        }
+    }
+
     pub fn set_section(&mut self, section: Option<String>) {
         self.section = section;
     }
@@ -472,6 +626,37 @@ impl QbeFunction {
             .retain(|b| Some(*b) == first || self.lines.iter().any(|l| l.block == *b));
     }
 
+    /// Blocks reachable from the entry block, following every `@bN` mention in
+    /// the instruction text (jumps, branches, phi inputs and unwind labels).
+    fn reachable_blocks(&self) -> std::collections::HashSet<u32> {
+        use std::collections::HashSet;
+        let mut live: HashSet<u32> = HashSet::new();
+        let first = match self.blocks.first() {
+            Some(b) => b.0,
+            None => return live,
+        };
+        live.insert(first);
+        loop {
+            let mut added = false;
+            for line in &self.lines {
+                if !live.contains(&line.block.0) {
+                    continue;
+                }
+                for cap in line.text.match_indices("@b") {
+                    let rest = &line.text[cap.0 + 2..];
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(n) = digits.parse::<u32>() {
+                        if live.insert(n) {
+                            added = true;
+                        }
+                    }
+                }
+            }
+            if !added {
+                return live;
+            }
+        }
+    }
     pub fn render(&self, out: &mut String) {
         if let Some(section) = &self.section {
             out.push_str(&format!("section \"{section}\"\n"));
@@ -479,21 +664,47 @@ impl QbeFunction {
         if self.export {
             out.push_str("export ");
         }
-        let ret = self
-            .ret_ty
-            .map_or(String::new(), |t| String::from(t.class()) + " ");
-        let params = self
+        let ret = if let Some(agg) = &self.ret_agg {
+            format!(":{agg} ")
+        } else {
+            self.ret_ty
+                .map_or(String::new(), |t| String::from(t.class()) + " ")
+        };
+        let mut params = self
             .params
             .iter()
-            .map(|(n, t)| format!("{} %{}", t.class(), n))
+            .enumerate()
+            .map(|(i, (n, t))| {
+                let cls = self
+                    .param_aggs
+                    .get(i)
+                    .and_then(|a| a.as_ref())
+                    .map_or_else(|| String::from(t.class()), |a| format!(":{a}"));
+                format!("{cls} %{n}")
+            })
             .collect::<Vec<_>>()
             .join(", ");
+        if self.vararg {
+            if params.is_empty() {
+                params.push_str("...");
+            } else {
+                params.push_str(", ...");
+            }
+        }
         let dollar = String::from("$");
         let head = format!("function {ret}{dollar}{}({params}) {{", self.name);
         out.push_str(&head);
         out.push('\n');
         let empty = self.lines.is_empty();
+        // Skip unreachable blocks: QBE's SSA construction only renames temps in
+        // blocks its RPO walk reaches, so a use left in a dead block keeps the
+        // pre-renaming name and fails ssacheck ("used but never defined").
+        // Dead blocks come from helper control flow whose branches all diverge.
+        let live = self.reachable_blocks();
         for b in &self.blocks {
+            if !live.contains(&b.0) {
+                continue;
+            }
             let _ = writeln!(out, "@b{}", b.0);
             if empty && *b == self.blocks[0] {
                 // QBE rejects a function with no instructions. This happens
@@ -513,6 +724,8 @@ impl QbeFunction {
 pub struct QbeModule {
     pub name: String,
     functions: Vec<QbeFunction>,
+    /// Aggregate type declarations `type :name = { ... }` (name without colon).
+    types: Vec<(String, String)>,
     data: String,
     /// Symbols that need a weak definition in the emitted object.
     pub weak_symbols: Vec<String>,
@@ -520,6 +733,9 @@ pub struct QbeModule {
     pub global_asm: String,
     /// C wrapper sources needed for extern-C HFA returns.
     pub c_wrappers: Vec<String>,
+    /// C++ wrapper sources (compiled with clang++ so clang emits correct EH
+    /// tables). Used for the generated `__rust_try` shim under panic=unwind.
+    pub cpp_wrappers: Vec<String>,
 }
 
 impl QbeModule {
@@ -527,10 +743,12 @@ impl QbeModule {
         QbeModule {
             name: name.to_owned(),
             functions: Vec::new(),
+            types: Vec::new(),
             data: String::new(),
             weak_symbols: Vec::new(),
             global_asm: String::new(),
             c_wrappers: Vec::new(),
+            cpp_wrappers: Vec::new(),
         }
     }
 
@@ -575,13 +793,30 @@ impl QbeModule {
         }
     }
 
+    /// Register an aggregate type declaration `type :<name> = <body>` (name
+    /// without the leading colon, body like "{ l, l }"). Deduplicated by name.
+    pub fn add_type(&mut self, name: &str, body: &str) {
+        if !self.types.iter().any(|(n, _)| n == name) {
+            self.types.push((name.to_owned(), body.to_owned()));
+        }
+    }
+
     pub fn emit_il(&self) -> String {
         let mut out = String::new();
+        for (name, body) in &self.types {
+            out.push_str(&format!("type :{name} = {body}\n"));
+        }
+        if !self.types.is_empty() {
+            out.push('\n');
+        }
         out.push_str(&self.data);
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
         for f in &self.functions {
+            if let Some(file) = &f.dbg_file {
+                out.push_str(&format!("dbgfile \"{file}\"\n"));
+            }
             f.render(&mut out);
         }
         out

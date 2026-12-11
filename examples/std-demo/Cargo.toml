@@ -1,0 +1,10 @@
+[package]
+name = "qbe-std-demo"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "qbe-std-demo"
+path = "src/main.rs"
+
+[workspace]

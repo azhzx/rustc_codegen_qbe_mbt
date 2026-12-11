@@ -223,6 +223,14 @@ fn locate_capi(repo: &Path, out: &Path, include: &Path) -> PathBuf {
             .current_dir(repo)
             .status();
     }
+    // The current MoonBit toolchain emits a static archive for
+    // `foreign_library` packages; the older layout's `.o` can linger in the
+    // build tree forever and silently shadow the fresh code. Prefer the
+    // archive, and only fall back to the object when there is none.
+    let archive = repo.join("_build/native/debug/build/ir_builder_capi/ir_builder_capi.a");
+    if archive.exists() {
+        return archive;
+    }
     if obj.exists() {
         return obj;
     }

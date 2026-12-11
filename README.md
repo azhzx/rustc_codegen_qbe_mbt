@@ -78,24 +78,57 @@ produces target/debug/librustc_codegen_qbe_mbt.dylib. Release:
 
 ## Usage
 
-Point rustc at the dylib:
+One-time setup (the first two are needed for every mode):
 
-    rustc --crate-type=staticlib \
-        -Zcodegen-backend=$PWD/target/debug/librustc_codegen_qbe_mbt.dylib \
-        -Cpanic=abort -Cdebug-assertions=off -Coverflow-checks=off \
-        -Ccodegen-units=1 \
-        -o libfoo.a foo.rs
+    ./y.sh build                 # target/debug/librustc_codegen_qbe_mbt.dylib
+    ./y.sh dist                  # dist/rustc-qbe, dist/cargo-qbe
+    scripts/sysroot-unwind.sh    # dist/sysroot-unwind (panic=unwind, needs ~10 min)
+    ./y.sh sysroot               # optional: dist/sysroot (panic=abort)
 
-Overflow checks must be disabled until checked arithmetic is implemented, and
-panic=abort is required because unwinding is not supported.
+Then the two wrappers pick the backend, the self-hosted sysroot, the panic
+strategy and the required flags for you:
 
-Wrapper drivers:
+    # one file
+    scripts/qbe-rustc hello.rs -o hello && ./hello
 
-    ./y.sh dist
-    QBE_REAL_RUSTC=$(rustup which rustc) dist/rustc-qbe --crate-type=staticlib ...
-    dist/cargo-qbe build
+    # a cargo project (any project, or the bundled demo)
+    scripts/qbe-cargo run
+    scripts/qbe-cargo run --manifest-path examples/std-demo/Cargo.toml
 
-The wrappers only work for no_std crates for now; cargo/std builds need M3.
+Equivalent raw invocations, if you prefer no scripts:
+
+    rustc --codegen-backend=$PWD/target/debug/librustc_codegen_qbe_mbt.dylib \
+        --sysroot $PWD/dist/sysroot-unwind -Zunstable-options \
+        -Cpanic=unwind -Cdebug-assertions=off -Coverflow-checks=off \
+        -Ccodegen-units=1 -Clink-arg=-lc++abi hello.rs -o hello
+
+    QBE_REAL_RUSTC=$(rustup which --toolchain nightly-2026-11-20 rustc) \
+    QBE_MBT_BACKEND=$PWD/target/debug/librustc_codegen_qbe_mbt.dylib \
+    RUSTC=$PWD/dist/rustc-qbe \
+    RUSTFLAGS="--sysroot=$PWD/dist/sysroot-unwind -Zunstable-options -Cpanic=unwind \
+        -Cdebug-assertions=off -Coverflow-checks=off -Ccodegen-units=1 \
+        -Clink-arg=-lc++abi" \
+    cargo build
+
+Notes:
+
+- `-Ccodegen-units=1` is required: multi-CGU builds link-fail today (see
+  docs/limitations.md).
+- Overflow checks are disabled because the backend does not implement them.
+- `-Cpanic=unwind` needs the unwind sysroot plus `-lc++abi`; the wrappers pick
+  the matching sysroot from `QBE_SYSROOT` / `QBE_PANIC`.
+- `scripts/qbe-cargo` builds with `--target <host-triple>` so cargo keeps its
+  normal host/target artifact split. Build scripts, proc macros and their
+  dependencies use the host std; the target code uses the self-hosted sysroot
+  and the QBE backend. Target artifacts live under
+  `target/<host-triple>/debug`.
+- Watching the backend work: `QBE_MBT_SAVE_ASM=out.s` (QBE asm),
+  `QBE_MBT_SAVE_IL=dir/` (pre-pass IL, one file per module),
+  `QBE_MBT_DUMP_PASS=pai` + `QBE_MBT_DUMP_PASS_OUT=file` (IL after each pass).
+- `QBE_RUSTFLAGS_EXTRA` appends extra flags in both wrappers.
+
+The bundled demo (`examples/std-demo`) exercises HashMap growth, BTreeMap,
+file I/O, Arc/Mutex threads, formatting and catch_unwind in one binary.
 
 ## Tests
 
