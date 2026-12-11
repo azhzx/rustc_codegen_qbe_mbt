@@ -38,7 +38,9 @@ sysroot() {
     local sys="$root/dist/sysroot"
     local build_dir="$root/target/sysroot-build"
     build
+    mkdir -p "$root/dist"
     rustc -O "$root/scripts/rustc-qbe.rs" -o "$root/dist/rustc-qbe"
+    rustc -O "$root/scripts/cargo-qbe.rs" -o "$root/dist/cargo-qbe"
     rm -rf "$sys" "$build_dir"
     mkdir -p "$build_dir/src" "$sys/lib/rustlib/$target/lib"
     cat > "$build_dir/Cargo.toml" <<'TOML'
